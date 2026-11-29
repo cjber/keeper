@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-11-29
+
 - **A worktree whose commits were cherry-picked into a merged PR is no longer blocked as "commits on no remote".** A
   merged PR whose head holds every local commit by patch id, even after later commits there edited the same lines,
   proves the checkout, once its merge commit is on the default branch.

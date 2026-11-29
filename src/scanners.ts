@@ -585,7 +585,9 @@ const unfinishedOperations = ["rebase-merge", "rebase-apply", "BISECT_LOG", "MER
  * instead: every file the local commits changed is exactly as the merge commit landed it. A branch folded into another
  * PR, an integration branch say, closes unmerged while that PR's squash lands its work, so any merged PR whose head holds
  * the local commits proves it too, once its merge commit is on the default branch. GitHub keeps that head as
- * refs/pull/N/head after the branch is deleted, so the commits stay on a remote.
+ * refs/pull/N/head after the branch is deleted, so the commits stay on a remote. Commits cherry-picked onto another
+ * branch have new SHAs, so a merged PR holds them by patch id instead: `git cherry` finds none of the local commits
+ * missing from its head, even when later commits there edited the same lines.
  */
 async function findMerged(
   pullRequests: readonly PullRequest[],
@@ -606,24 +608,29 @@ async function findMerged(
   }
   if (!mainline) return undefined;
   const landed = pullRequests.filter((pr) => pr.state === "MERGED" && pr.mergeCommit?.oid);
-  // One walk rules out the usual case: no merged head this clone holds contains HEAD. A head it never fetched is skipped.
-  const outside = await git(
-    "rev-list",
-    "--ignore-missing",
-    "--max-count=1",
-    "HEAD",
-    "--not",
-    ...landed.map((pr) => pr.headRefOid),
-  );
-  if (outside.code !== 0 || outside.stdout) return undefined;
+  const own = await git("rev-list", "HEAD", "--not", "--remotes");
+  if (own.code !== 0) return undefined;
+  const ownShas = new Set(own.stdout.split("\n").filter(Boolean));
   for (const pr of landed) {
-    if (
-      (await git("merge-base", "--is-ancestor", "HEAD", pr.headRefOid)).code === 0 &&
-      (await git("merge-base", "--is-ancestor", pr.mergeCommit?.oid ?? "", mainline)).code === 0
-    )
-      return pr;
+    // A head this clone never fetched proves nothing, and neither does a merge that never reached the default branch.
+    const holds =
+      (await git("merge-base", "--is-ancestor", "HEAD", pr.headRefOid)).code === 0 ||
+      (await holdsByPatch(pr, git, ownShas));
+    if (holds && (await git("merge-base", "--is-ancestor", pr.mergeCommit?.oid ?? "", mainline)).code === 0) return pr;
   }
   return undefined;
+}
+
+/** git cherry marks a commit "-" when the head holds one with the same patch id, and "+" when it does not. */
+async function holdsByPatch(
+  pr: PullRequest,
+  git: (...args: string[]) => Promise<{ code: number; stdout: string }>,
+  ownShas: ReadonlySet<string>,
+): Promise<boolean> {
+  const cherry = await git("cherry", pr.headRefOid, "HEAD");
+  return (
+    cherry.code === 0 && !cherry.stdout.split("\n").some((line) => line.startsWith("+ ") && ownShas.has(line.slice(2)))
+  );
 }
 
 /** Every file changed since HEAD forked from the merge commit's history is identical in the merge commit. */

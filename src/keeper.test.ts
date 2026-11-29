@@ -1497,6 +1497,45 @@ test("a branch folded into another PR's squash is proven by that PR's head, and 
   expect(extra.findings[0]?.blockers.join()).toContain("on no remote");
 });
 
+test("commits cherry-picked into a merged PR are proven by their patch ids, not their SHAs", async () => {
+  const path = await worktree("picked");
+  const main = join(home, "picked-main");
+  writeFileSync(join(path, "file"), "work");
+  await git(path, "commit", "-qam", "work");
+  const picked = await git(path, "rev-parse", "HEAD");
+  // The commit is cherry-picked onto another branch, which edits the same lines again before its PR is squash-merged.
+  await git(main, "checkout", "-qb", "b-other");
+  writeFileSync(join(main, "base"), "moved");
+  await git(main, "add", ".");
+  await git(main, "commit", "-qm", "base moved");
+  await git(main, "cherry-pick", picked);
+  writeFileSync(join(main, "file"), "work, edited");
+  await git(main, "commit", "-qam", "edit");
+  const other = await git(main, "rev-parse", "HEAD");
+  await git(main, "checkout", "-q", "main");
+  await git(main, "merge", "-q", "--squash", "b-other");
+  await git(main, "commit", "-qm", "squash");
+  const squash = await git(main, "rev-parse", "HEAD");
+  await git(main, "push", "-q", "origin", "HEAD:main", `${other}:refs/pull/8/head`);
+  await git(main, "remote", "set-head", "origin", "main");
+  const listed = (mergeCommit: string) => async (): Promise<PullRequest[]> => [
+    { number: 8, state: "MERGED", headRefName: "b-other", headRefOid: other, mergeCommit: { oid: mergeCommit } },
+  ];
+  const report = await scan({ ...ctx, pullRequests: listed(squash) }, ["worktree"]);
+  expect(report.findings[0]).toMatchObject({ risk: "low", blockers: [] });
+  expect(report.findings[0]?.reason).toContain("PR #8");
+  // A PR merged into a base that never reached the default branch landed nothing there.
+  const stacked = await scan({ ...ctx, pullRequests: listed(other) }, ["worktree"]);
+  expect(stacked.findings[0]?.blockers.join()).toContain("on no remote");
+  // Work committed after the cherry-pick is in no PR.
+  writeFileSync(join(path, "extra"), "unmerged");
+  await git(path, "add", ".");
+  await git(path, "commit", "-qm", "more");
+  const extra = await scan({ ...ctx, pullRequests: listed(squash) }, ["worktree"]);
+  expect(extra.findings[0]?.risk).toBe("medium");
+  expect(extra.findings[0]?.blockers.join()).toContain("on no remote");
+});
+
 test("a checkout whose status cannot be read is blocked even when merged", async () => {
   const path = await worktree("unreadable");
   const head = await git(path, "rev-parse", "HEAD");

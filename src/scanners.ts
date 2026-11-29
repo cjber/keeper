@@ -608,14 +608,19 @@ async function findMerged(
   }
   if (!mainline) return undefined;
   const landed = pullRequests.filter((pr) => pr.state === "MERGED" && pr.mergeCommit?.oid);
-  const own = await git("rev-list", "HEAD", "--not", "--remotes");
+  const [own, merges] = await Promise.all([
+    git("rev-list", "HEAD", "--not", "--remotes"),
+    git("rev-list", "--merges", "--max-count=1", "HEAD", "--not", "--remotes"),
+  ]);
   if (own.code !== 0) return undefined;
   const ownShas = new Set(own.stdout.split("\n").filter(Boolean));
+  // git cherry skips merge commits, so a merge's own resolution has no patch id to find in a PR.
+  const byPatch = merges.code === 0 && !merges.stdout;
   for (const pr of landed) {
     // A head this clone never fetched proves nothing, and neither does a merge that never reached the default branch.
     const holds =
       (await git("merge-base", "--is-ancestor", "HEAD", pr.headRefOid)).code === 0 ||
-      (await holdsByPatch(pr, git, ownShas));
+      (byPatch && (await holdsByPatch(pr, git, ownShas)));
     if (holds && (await git("merge-base", "--is-ancestor", pr.mergeCommit?.oid ?? "", mainline)).code === 0) return pr;
   }
   return undefined;

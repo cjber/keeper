@@ -1534,6 +1534,28 @@ test("commits cherry-picked into a merged PR are proven by their patch ids, not 
   const extra = await scan({ ...ctx, pullRequests: listed(squash) }, ["worktree"]);
   expect(extra.findings[0]?.risk).toBe("medium");
   expect(extra.findings[0]?.blockers.join()).toContain("on no remote");
+  // A merge commit has no patch id, so its own resolution stays unproven.
+  await git(path, "reset", "-q", "--hard", picked);
+  await git(path, "checkout", "-qb", "side", "HEAD~1");
+  writeFileSync(join(path, "sidefile"), "side");
+  await git(path, "add", ".");
+  await git(path, "commit", "-qm", "side");
+  await git(path, "checkout", "-q", "b-picked");
+  await git(path, "merge", "-q", "--no-ff", "-m", "merge", "side");
+  const sidePick = await git(path, "rev-parse", "side");
+  await git(main, "fetch", "-q", path, "side");
+  await git(main, "checkout", "-q", "b-other");
+  await git(main, "cherry-pick", sidePick);
+  const withSide = await git(main, "rev-parse", "HEAD");
+  const both = async (): Promise<PullRequest[]> => [
+    { number: 9, state: "MERGED", headRefName: "b-other", headRefOid: withSide, mergeCommit: { oid: squash } },
+  ];
+  const merge = await scan({ ...ctx, pullRequests: both }, ["worktree"]);
+  expect(merge.findings[0]?.blockers.join()).toContain("on no remote");
+  // Without the merge commit the same PR holds every local commit.
+  await git(path, "reset", "-q", "--hard", "side");
+  const side = await scan({ ...ctx, pullRequests: both }, ["worktree"]);
+  expect(side.findings[0]).toMatchObject({ risk: "low", blockers: [] });
 });
 
 test("a checkout whose status cannot be read is blocked even when merged", async () => {

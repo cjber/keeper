@@ -172,6 +172,8 @@ archive is dropped and the worktree stays.
 | Merged, and it holds every local commit | low, so `keeper auto` runs it | 1 idle day |
 | Closed without merging, or merged without some local commits | medium, so it waits for approval | `--stale-days` |
 
+The PR must be the branch's own: a closed or merged PR of the same name whose head is neither behind nor ahead of the checkout (a reused branch name) blocks as before. The idle window counts from the newest uncommitted file as well as the last commit, and untracked files over 1G are not archived, so that worktree stays.
+
 Holds, a running process inside the worktree, an open PR and an unfinished rebase or merge block it as before.
 `keeper auto` deletes archives older than `archiveDays` (default 30). To restore one, clone or enter the repo, then
 `git fetch unpushed.bundle HEAD && git checkout FETCH_HEAD`, `git apply uncommitted.patch` and `tar -xzf untracked.tgz`.

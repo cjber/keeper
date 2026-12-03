@@ -734,11 +734,7 @@ async function inspectWorktree(path: string, context: Context, lookup: PullReque
     );
   // A pull request that is over, merged without proving these commits or closed, means the work was finished or given
   // up. What deleting would lose is archived first, so the checkout is no longer stuck on files it will never commit.
-  const over = open
-    ? undefined
-    : pullRequests
-        .filter((pr) => pr.state !== "OPEN" && pr.headRefName === branch)
-        .sort((a, b) => b.number - a.number)[0];
+  const over = open ? undefined : await relatedOver(pullRequests, branch, git);
   const archive = atRisk.length > 0 && !blockers.length && Boolean(merged ?? over);
   if (!archive) blockers.push(...atRisk);
   const mainline = mainlineRef.replace(/^origin\//, "");
@@ -759,6 +755,8 @@ async function inspectWorktree(path: string, context: Context, lookup: PullReque
   const touched = Math.min(
     ageDays(path, context.now),
     gitDir ? headAge(gitDir, context.now) : Number.POSITIVE_INFINITY,
+    // Neither signal sees an edit to an existing file, which is what an archived worktree's person may still be doing.
+    archive ? await editAge(path, context.now, git) : Number.POSITIVE_INFINITY,
   );
   // Only a merge outruns the age window. Pushed work loses nothing when deleted, and a branch just cut from main is
   // contained in it and about to be used, so both wait a short window rather than staleDays.
@@ -791,6 +789,45 @@ async function inspectWorktree(path: string, context: Context, lookup: PullReque
     branch: branch && branch !== "HEAD" ? branch : undefined,
     head: head || undefined,
   };
+}
+
+/**
+ * The newest finished PR of this branch that the checkout descends from or sits behind. The head test matters because
+ * branch names get reused: a new branch under an old PR's name has no commit in common with it, and its work must
+ * not read as that PR's leftovers. A head this clone never fetched relates to nothing, which leaves the work blocked.
+ */
+async function relatedOver(
+  pullRequests: readonly PullRequest[],
+  branch: string,
+  git: (...args: string[]) => Promise<{ code: number; stdout: string }>,
+): Promise<PullRequest | undefined> {
+  const finished = pullRequests.filter((pr) => pr.state !== "OPEN" && pr.headRefName === branch);
+  for (const pr of finished.sort((a, b) => b.number - a.number)) {
+    const behind = (await git("merge-base", "--is-ancestor", "HEAD", pr.headRefOid)).code === 0;
+    if (behind || (await git("merge-base", "--is-ancestor", pr.headRefOid, "HEAD")).code === 0) return pr;
+  }
+  return undefined;
+}
+
+/** Days since the newest file `git status` lists was written. A listed file that is gone counts as nothing. */
+async function editAge(
+  path: string,
+  now: number,
+  git: (...args: string[]) => Promise<{ code: number; stdout: string }>,
+): Promise<number> {
+  const [tracked, untracked] = await Promise.all([
+    git("diff", "HEAD", "--name-only", "-z"),
+    git("ls-files", "-z", "--others", "--exclude-standard"),
+  ]);
+  // A failed listing leaves the edits unknown, so the checkout counts as just touched.
+  if (tracked.code !== 0 || untracked.code !== 0) return 0;
+  let newest = Number.POSITIVE_INFINITY;
+  for (const file of [...tracked.stdout.split("\0"), ...untracked.stdout.split("\0")].filter(Boolean)) {
+    try {
+      newest = Math.min(newest, (now - lstatSync(join(path, file)).mtimeMs) / 86_400_000);
+    } catch {}
+  }
+  return newest;
 }
 
 function relativeToRoot(path: string, roots: readonly string[]): string {

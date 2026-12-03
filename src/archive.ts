@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { run } from "./system";
 
@@ -15,6 +15,19 @@ export const archiveParts = {
   untracked: "untracked.tgz",
   branch: "branch",
 } as const;
+
+/** Untracked files past this size are not archived, so keeper never fills the disk it is clearing. */
+export const archiveCapBytes = 1024 ** 3;
+
+function untrackedBytes(root: string, list: string): number {
+  let total = 0;
+  for (const file of readFileSync(list, "latin1").split("\0").filter(Boolean)) {
+    try {
+      total += lstatSync(join(root, Buffer.from(file, "latin1").toString())).size;
+    } catch {}
+  }
+  return total;
+}
 
 /** Where one worktree's archive goes: `<repo>_<worktree>`, with the time added when that name is taken. */
 export function archiveDir(root: string, worktree: string, gitDir: string | undefined, now: number): string {
@@ -67,6 +80,11 @@ export async function archiveWorktree(path: string, dest: string, branch: string
       "listing untracked files",
     );
     if (statSync(list).size > 0) {
+      const bytes = untrackedBytes(path, list);
+      if (bytes > archiveCapBytes)
+        throw new Error(
+          `untracked files hold ${Math.round(bytes / 1024 ** 2)}M, too large to archive. Move or delete them`,
+        );
       const tarball = join(dest, archiveParts.untracked);
       await must(["tar", "-czf", tarball, "-C", path, "--null", "-T", list], path, "packing untracked files");
       await must(["tar", "-tzf", tarball], path, "verifying untracked files");

@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+- **The terminal interface runs on OpenTUI 0.9.10.** keeper picks up the upstream fixes in its rendering library; no
+  command or flag changes.
+
 ## [0.9.4] - 2026-11-29
 
 - **A worktree whose commits were cherry-picked into a merged PR is no longer blocked as "commits on no remote".** A

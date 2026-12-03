@@ -96,6 +96,8 @@ export interface Paths {
   worktrees: string[];
   aurClones: string[];
   state: string;
+  /** Where apply saves what a finished worktree still held before deleting it. */
+  archive: string;
   /** Where an older keeper kept its trash, which apply now deletes. */
   oldTrash: string;
   /** The temp dir the `tmp` category scans: $TMPDIR, else /tmp. */
@@ -112,6 +114,7 @@ export function defaultPaths(home = homedir(), env: Record<string, string | unde
     worktrees: [join(home, ".worktrees")],
     aurClones: [join(home, ".cache/paru/clone"), join(home, ".cache/yay")],
     state: join(env.XDG_STATE_HOME ?? join(home, ".local/state"), "keeper"),
+    archive: join(env.XDG_CACHE_HOME ?? join(home, ".cache"), "keeper/archive"),
     oldTrash: join(home, ".local/share/keeper/trash"),
     tmp: resolve(env.TMPDIR || "/tmp"),
     config: join(env.XDG_CONFIG_HOME ?? join(home, ".config"), "keeper/config.toml"),

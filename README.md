@@ -27,7 +27,7 @@ behind, proves its work before it touches anything, and then deletes it so the s
 - **Agents can protect their work.** `keeper hold` outranks every scanner until it expires, so a session can mark a
   worktree it will return to.
 - **Deleted means free.** `keeper apply` deletes at once, with no trash and nothing to restore, so the space a cleanup
-  reports is space you have. The safety is in what a plan may include: blockers, holds, proof, and a last check right
+  reports is space you have. The safety is in what a plan may include: blockers, holds, proof, archives, and a last check right
   before each deletion that no running process works in the path and no filesystem is mounted inside it. A deleted
   worktree's local branch goes too, only if it has not moved, and the log records every deleted path and its size.
 - **It renices instead of killing.** When the machine is overloaded, keeper names the commands holding the CPU and can
@@ -147,7 +147,7 @@ directory holding an install marker such as a `.exe`, `.toc` or `.pak`. A duplic
 keeper keeps is in a different top-level folder of your own documents: `Documents`, `Pictures`, `Music`, `Videos`,
 `Downloads` or `Desktop`.
 
-These block a worktree whatever its age: uncommitted files, commits on no remote, a running process inside it, an open
+These block a worktree whatever its age, unless its pull request is over and keeper can archive the work first (below): uncommitted files, commits on no remote, a running process inside it, an open
 pull request while the worktree has commits on no remote or uncommitted files, a rebase, merge, bisect or
 cherry-pick in progress, and any hold.
 
@@ -156,6 +156,27 @@ open: the branch and PR stay on the remote, and `git worktree add` recreates the
 day instead of `--stale-days`. A merged PR or the default branch holding every commit needs no idle time. That PR
 can be another branch's: a branch folded into an integration PR is proven by that PR's head once its merge is on the
 default branch.
+
+### Finished worktrees with leftovers
+
+A pull request that is over does not leave its worktree stuck on lockfile churn, stray edits or commits whose branch was
+deleted after a squash merge. Such a worktree is archived first, then deleted. The archive is
+`~/.cache/keeper/archive/<repo>_<worktree>/` and holds `unpushed.bundle` (commits on no remote), `uncommitted.patch`
+(tracked changes, binary included), `untracked.tgz` (files git neither tracks nor ignores) and `branch` (the branch name,
+then the head commit). Ignored files such as build output are not kept. The parts are verified before anything is
+deleted, and apply names the archive in `deleted` and the log. If the delete hook or a busy check stops the removal, the
+archive is dropped and the worktree stays.
+
+| PR state | Risk | Offered after |
+| --- | --- | --- |
+| Merged, and it holds every local commit | low, so `keeper auto` runs it | 1 idle day |
+| Closed without merging, or merged without some local commits | medium, so it waits for approval | `--stale-days` |
+
+The PR must be the branch's own: a closed or merged PR of the same name whose head is neither behind nor ahead of the checkout (a reused branch name) blocks as before. The idle window counts from the newest uncommitted file as well as the last commit, and untracked files over 1G are not archived, so that worktree stays.
+
+Holds, a running process inside the worktree, an open PR and an unfinished rebase or merge block it as before.
+`keeper auto` deletes archives older than `archiveDays` (default 30). To restore one, clone or enter the repo, then
+`git fetch unpushed.bundle HEAD && git checkout FETCH_HEAD`, `git apply uncommitted.patch` and `tar -xzf untracked.tgz`.
 
 ## Blocked findings
 
@@ -262,6 +283,8 @@ logs = ["~/scripts/backup.log"]
 warnFreeGb = 20
 # Files under $HOME this large or more are offered by `large` once stale, outside application trees. Default: 524288000 (500M)
 largeBytes = 524288000
+# Days keeper auto keeps the archive of a deleted worktree. Default: 30
+archiveDays = 30
 # Run with a worktree's path right before keeper deletes it.
 deleteHook = "~/bin/drop-worktree-db"
 # Have keeper auto return main checkouts to the default branch and fast-forward them.

@@ -7,17 +7,21 @@ import {
   lutimesSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as archive from "./archive";
+import { expireArchives } from "./archive";
 import { cachedScan, categoriesOf, lastKnown } from "./cache";
 import { claimRefusal, health, runCli, schema } from "./cli";
 import { freshen } from "./freshen";
@@ -37,6 +41,7 @@ import {
   sampleMs,
   scan,
   tmpPatterns,
+  withHolds,
   worktreeDirs,
 } from "./scanners";
 import { defaultPaths, holders, liveFiles, niceness, run, scratchRoots, timedOut, waitFor } from "./system";
@@ -1558,7 +1563,8 @@ test("a branch folded into another PR's squash is proven by that PR's head, and 
   // Without a known default branch nothing shows the PR landed.
   await git(main, "remote", "set-head", "origin", "-d");
   const headless = await scan({ ...ctx, pullRequests: listed(squash) }, ["worktree"]);
-  expect(headless.findings[0]?.blockers.join()).toContain("on no remote");
+  // The PR holds the commits but nothing shows it landed, so the work is archived rather than called proven.
+  expect(headless.findings[0]).toMatchObject({ archive: true, risk: "medium" });
   await git(main, "remote", "set-head", "origin", "main");
   // A detached pre-squash head of the integration branch is held by the same PR.
   await git(path, "checkout", "-q", "--detach", integration);
@@ -1573,8 +1579,8 @@ test("a branch folded into another PR's squash is proven by that PR's head, and 
   await git(path, "add", ".");
   await git(path, "commit", "-qm", "more");
   const extra = await scan({ ...ctx, pullRequests: listed(squash) }, ["worktree"]);
-  expect(extra.findings[0]?.risk).toBe("medium");
-  expect(extra.findings[0]?.blockers.join()).toContain("on no remote");
+  // The PR holds the earlier commits, so the extra work is archived once idle instead of blocked.
+  expect(extra.findings[0]).toMatchObject({ archive: true, risk: "medium" });
 });
 
 test("commits cherry-picked into a merged PR are proven by their patch ids, not their SHAs", async () => {
@@ -2359,4 +2365,191 @@ test("a bulk plan never takes apps or personal files, whatever the risk ceiling"
   );
   expect(chosen.map((item) => item.id)).toEqual(["orphan", "low"]);
   expect(schema().explicit).toContain("keeper plan");
+});
+
+/** A worktree left behind by a finished PR: a local commit, a tracked edit, a staged file and an untracked one. */
+async function leftovers(name: string): Promise<{ path: string; head: string }> {
+  const path = await worktree(name);
+  writeFileSync(join(path, "work"), "committed");
+  await git(path, "add", ".");
+  await git(path, "commit", "-qm", "work");
+  const head = await git(path, "rev-parse", "HEAD");
+  writeFileSync(join(path, "file"), "edited after merge");
+  writeFileSync(join(path, "staged"), "staged\0binary");
+  await git(path, "add", "staged");
+  writeFileSync(join(path, "stray"), "untracked");
+  mkdirSync(join(path, "target"));
+  writeFileSync(join(path, "target/out"), "ignored build output");
+  for (const file of ["file", "staged", "stray"]) age(join(path, file));
+  age(path);
+  ageHead(`${name}-main`);
+  return { path, head };
+}
+
+test("a merged worktree with leftovers is archived, then removed, and the archive restores it", async () => {
+  const { path, head } = await leftovers("merged-dirty");
+  const merged = { ...ctx, pullRequests: pull("MERGED", head, "b-merged-dirty") };
+  const report = await scan(merged, ["worktree"]);
+  expect(report.findings[0]).toMatchObject({ risk: "low", archive: true, blockers: [] });
+  const outcome = await applyPlan(await createPlan(ctx.paths, report.findings, 7), merged);
+  expect(outcome.failed).toEqual([]);
+  expect(existsSync(path)).toBe(false);
+  const archive = outcome.deleted[0]?.archive as string;
+  expect(archive).toBe(join(ctx.paths.archive, "merged-dirty-main_merged-dirty"));
+  expect(readFileSync(join(archive, "branch"), "utf8")).toBe(`b-merged-dirty\n${head}\n`);
+  expect(readFileSync(join(ctx.paths.state, "audit.jsonl"), "utf8")).toContain(archive);
+
+  // Restore into a fresh clone of the remote: the commit, the tracked edit and the staged and untracked files.
+  const restored = join(home, "restored");
+  await git(home, "clone", "-q", join(home, "merged-dirty.git"), restored);
+  await git(restored, "bundle", "verify", join(archive, "unpushed.bundle"));
+  await git(restored, "fetch", "-q", join(archive, "unpushed.bundle"), "HEAD");
+  await git(restored, "checkout", "-q", "FETCH_HEAD");
+  expect(await git(restored, "rev-parse", "HEAD")).toBe(head);
+  await git(restored, "apply", join(archive, "uncommitted.patch"));
+  await run(["tar", "-xzf", join(archive, "untracked.tgz"), "-C", restored]);
+  expect(readFileSync(join(restored, "file"), "utf8")).toBe("edited after merge");
+  expect(readFileSync(join(restored, "staged"), "utf8")).toBe("staged\0binary");
+  expect(readFileSync(join(restored, "stray"), "utf8")).toBe("untracked");
+  expect(existsSync(join(restored, "target"))).toBe(false);
+});
+
+test("a merged worktree with leftovers waits out the idle window", async () => {
+  const { path, head } = await leftovers("merged-fresh");
+  const merged = { ...ctx, pullRequests: pull("MERGED", head, "b-merged-fresh") };
+  utimesSync(path, new Date(), new Date());
+  expect((await scan(merged, ["worktree"])).findings[0]?.blockers.join()).toContain("touched");
+  // An edit to an existing file moves no directory time, so the files themselves are what show the checkout is in use.
+  age(path);
+  writeFileSync(join(path, "file"), "edited just now");
+  expect((await scan(merged, ["worktree"])).findings[0]?.blockers.join()).toContain("touched");
+});
+
+test("a worktree whose PR closed with unpushed commits is archived at medium risk", async () => {
+  const path = await worktree("closed");
+  await commitLocally(path);
+  const head = await git(path, "rev-parse", "HEAD");
+  age(path);
+  ageHead("closed-main");
+  const closed = { ...ctx, pullRequests: pull("CLOSED", head, "b-closed") };
+  const report = await scan(closed, ["worktree"]);
+  expect(report.findings[0]).toMatchObject({ risk: "medium", archive: true, blockers: [] });
+  expect(bulkPlan(report.findings, "low")).toEqual([]);
+  const outcome = await applyPlan(await createPlan(ctx.paths, report.findings, 7), closed);
+  const archive = outcome.deleted[0]?.archive as string;
+  expect(existsSync(path)).toBe(false);
+  expect(existsSync(join(archive, "uncommitted.patch"))).toBe(false);
+  await git(home, "clone", "-q", join(home, "closed.git"), join(home, "restored"));
+  await git(join(home, "restored"), "bundle", "verify", join(archive, "unpushed.bundle"));
+  expect(await git(home, "bundle", "list-heads", join(archive, "unpushed.bundle"))).toContain(head);
+});
+
+test("a new branch under a closed PR's reused name is blocked, not archived", async () => {
+  const path = await worktree("reused");
+  await commitLocally(path);
+  age(path);
+  ageHead("reused-main");
+  const report = await scan({ ...ctx, pullRequests: pull("CLOSED", "0".repeat(40), "b-reused") }, ["worktree"]);
+  expect(report.findings[0]?.archive).toBeUndefined();
+  expect(report.findings[0]?.blockers.join()).toContain("on no remote");
+});
+
+test("untracked files past the archive cap stop the removal and leave the worktree", async () => {
+  const { path, head } = await leftovers("huge");
+  writeFileSync(join(path, "big"), "");
+  truncateSync(join(path, "big"), archive.archiveCapBytes + 1);
+  age(join(path, "big"));
+  age(path);
+  const small = { ...ctx, pullRequests: pull("MERGED", head, "b-huge") };
+  const report = await scan(small, ["worktree"]);
+  const finding = { ...(report.findings[0] as Finding) };
+  expect(finding.archive).toBe(true);
+  const outcome = await applyPlan(await createPlan(ctx.paths, [finding], 7), small);
+  expect(outcome.failed[0]?.error).toContain("too large to archive");
+  expect(existsSync(path)).toBe(true);
+  expect(existsSync(ctx.paths.archive) ? readdirSync(ctx.paths.archive) : []).toEqual([]);
+});
+
+test("archives of same-named worktrees never share a folder", () => {
+  const root = join(home, "archives");
+  const taken: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const dest = archive.archiveDir(root, "/w/same", "/r/repo/.git", 5);
+    mkdirSync(dest, { recursive: true });
+    taken.push(dest);
+  }
+  expect(new Set(taken).size).toBe(3);
+});
+
+test("a worktree holding a submodule is not archived", async () => {
+  const { path, head } = await leftovers("sub");
+  const sub = await worktree("sub-lib");
+  await git(path, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "lib");
+  await git(path, "commit", "-qm", "add lib");
+  const dest = join(home, "sub-archive");
+  await expect(archive.archiveWorktree(path, dest, "b-sub", head)).rejects.toThrow("submodules");
+  expect(existsSync(dest)).toBe(false);
+});
+
+test("a held worktree is never archived or removed", async () => {
+  const { path, head } = await leftovers("held");
+  const held = { ...ctx, pullRequests: pull("MERGED", head, "b-held") };
+  writeLedger(ctx.paths, {
+    holds: [{ path, until: "2099-01-01T00:00:00Z", reason: "mine", actor: "me", at: new Date().toISOString() }],
+    claims: [],
+  });
+  const finding = withHolds(held, (await scan(held, ["worktree"])).findings)[0] as Finding;
+  expect(finding.blockers.join()).toContain("held by me");
+  const outcome = await applyPlan(await createPlan(ctx.paths, [finding], 7), held);
+  expect(outcome.applied).toEqual([]);
+  expect(existsSync(path)).toBe(true);
+  expect(existsSync(ctx.paths.archive)).toBe(false);
+});
+
+test("a worktree a process works in is neither archived nor removed", async () => {
+  const { path, head } = await leftovers("busy");
+  const busy = { ...ctx, pullRequests: pull("MERGED", head, "b-busy") };
+  const report = await scan(busy, ["worktree"]);
+  expect(report.findings[0]?.blockers).toEqual([]);
+  const child = Bun.spawn(["sleep", "30"], { cwd: path, stdout: "ignore", stderr: "ignore" });
+  try {
+    for (let i = 0; i < 40 && !holders(path, liveFiles()); i++) await Bun.sleep(25);
+    const outcome = await applyPlan(await createPlan(ctx.paths, report.findings, 7), busy);
+    expect(outcome.applied).toEqual([]);
+    expect(outcome.failed[0]?.error).toContain("a running process works in");
+    expect(existsSync(join(path, "stray"))).toBe(true);
+    expect(existsSync(ctx.paths.archive)).toBe(false);
+  } finally {
+    child.kill();
+    await child.exited;
+  }
+});
+
+test("a failing delete hook leaves the worktree and no archive behind", async () => {
+  const { path, head } = await leftovers("hooked");
+  const hook = join(home, "hook");
+  writeFileSync(hook, "#!/bin/sh\nexit 3\n", { mode: 0o755 });
+  const hooked = {
+    ...ctx,
+    config: { ...ctx.config, deleteHook: hook },
+    pullRequests: pull("MERGED", head, "b-hooked"),
+  };
+  const report = await scan(hooked, ["worktree"]);
+  const outcome = await applyPlan(await createPlan(ctx.paths, report.findings, 7), hooked);
+  expect(outcome.failed[0]?.error).toContain("delete hook");
+  expect(existsSync(path)).toBe(true);
+  expect(readdirSync(ctx.paths.archive)).toEqual([]);
+});
+
+test("archives are deleted once they are older than archiveDays, and nothing else is", () => {
+  const stale = join(ctx.paths.archive, "repo_old");
+  const fresh = join(ctx.paths.archive, "repo_new");
+  for (const dir of [stale, fresh]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(ctx.paths.archive, "stray-file"), "x");
+  age(stale);
+  expect(expireArchives(ctx.paths.archive, 7, Date.now())).toEqual([stale]);
+  expect(existsSync(stale)).toBe(false);
+  expect(existsSync(fresh)).toBe(true);
+  expect(existsSync(join(ctx.paths.archive, "stray-file"))).toBe(true);
+  expect(expireArchives(join(home, "no-such-dir"), 7, Date.now())).toEqual([]);
 });

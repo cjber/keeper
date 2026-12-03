@@ -151,6 +151,8 @@ export interface Config {
   largeBytes: number;
   /** Run with a worktree's path right before keeper deletes it. A non-zero exit keeps the worktree. */
   deleteHook: string;
+  /** Days `keeper auto` keeps what apply archived from a finished worktree before deleting the archive. */
+  archiveDays: number;
   /** Have `keeper auto` return primary checkouts to their default branch and fast-forward them. */
   freshen: boolean;
   /** Wizard colours. Empty keeps the terminal's own: reverse video for the cursor, dim for blocked rows. */
@@ -197,6 +199,7 @@ export const defaultConfig: Config = {
   warnFreeGb: 20,
   largeBytes: defaultLargeBytes,
   deleteHook: "",
+  archiveDays: 30,
   freshen: false,
   theme: defaultTheme,
 };
@@ -676,6 +679,8 @@ type PullRequestLookup = (commonDir: string, path: string, branch: string) => Pr
 async function inspectWorktree(path: string, context: Context, lookup: PullRequestLookup): Promise<Finding> {
   const git = (...args: string[]) => run(["git", "--no-optional-locks", "-C", path, ...args]);
   const blockers: string[] = [];
+  // What deleting the checkout would lose. A finished worktree archives it, any other keeps it as a blocker.
+  const atRisk: string[] = [];
   const [names, status, ahead, defaultBranch] = await Promise.all([
     git(
       "rev-parse",
@@ -699,7 +704,7 @@ async function inspectWorktree(path: string, context: Context, lookup: PullReque
     blockers.push("its files could not be checked, so uncommitted work is unknown. Look at it yourself");
   else if (status.stdout) {
     const files = status.stdout.split("\n").length;
-    blockers.push(
+    atRisk.push(
       `${count(files, "uncommitted or untracked file")}, commit, stash or delete ${files === 1 ? "it" : "them"}`,
     );
   }
@@ -722,13 +727,16 @@ async function inspectWorktree(path: string, context: Context, lookup: PullReque
   const mainlineRef = defaultBranch.stdout;
   const merged = await findMerged(pullRequests, branch, head, git, ownCommits, mainlineRef);
   // A merged branch is usually deleted from the remote, and the pull request is what still holds this commit.
-  if (!merged && (ahead.code !== 0 || ahead.stdout !== "0")) {
-    blockers.push(
-      ahead.stdout
-        ? `${count(Number(ahead.stdout), "commit")} on no remote, push ${ahead.stdout === "1" ? "it" : "them"} to keep the work`
-        : "unknown commits on no remote, push the branch to keep the work",
+  if (!merged && ahead.code !== 0) blockers.push("unknown commits on no remote, push the branch to keep the work");
+  else if (!merged && ahead.stdout !== "0")
+    atRisk.push(
+      `${count(Number(ahead.stdout), "commit")} on no remote, push ${ahead.stdout === "1" ? "it" : "them"} to keep the work`,
     );
-  }
+  // A pull request that is over, merged without proving these commits or closed, means the work was finished or given
+  // up. What deleting would lose is archived first, so the checkout is no longer stuck on files it will never commit.
+  const over = open ? undefined : await relatedOver(pullRequests, branch, git);
+  const archive = atRisk.length > 0 && !blockers.length && Boolean(merged ?? over);
+  if (!archive) blockers.push(...atRisk);
   const mainline = mainlineRef.replace(/^origin\//, "");
   const contained =
     Boolean(mainlineRef) &&
@@ -736,42 +744,89 @@ async function inspectWorktree(path: string, context: Context, lookup: PullReque
     (await git("merge-base", "--is-ancestor", "HEAD", mainlineRef)).code === 0;
   const proof = merged
     ? `Merged in PR #${merged.number}`
-    : contained
-      ? "Every commit is on the default branch"
-      : pushed
-        ? "Every commit is on a remote"
-        : "";
+    : archive && over
+      ? `PR #${over.number} ${over.state === "MERGED" ? "merged without these commits" : "closed without merging"}`
+      : contained
+        ? "Every commit is on the default branch"
+        : pushed
+          ? "Every commit is on a remote"
+          : "";
   // Commits and checkouts move logs/HEAD. The index will not do: any `git status` rewrites it.
   const touched = Math.min(
     ageDays(path, context.now),
     gitDir ? headAge(gitDir, context.now) : Number.POSITIVE_INFINITY,
+    // Neither signal sees an edit to an existing file, which is what an archived worktree's person may still be doing.
+    archive ? await editAge(path, context.now, git) : Number.POSITIVE_INFINITY,
   );
   // Only a merge outruns the age window. Pushed work loses nothing when deleted, and a branch just cut from main is
   // contained in it and about to be used, so both wait a short window rather than staleDays.
-  const window = pushed
-    ? Math.min(pushedIdleDays, context.staleDays)
-    : contained
-      ? Math.min(context.staleDays, containedDays)
-      : context.staleDays;
-  const idle = merged ? undefined : idleBlocker(touched, window);
+  const window =
+    pushed || (archive && merged)
+      ? Math.min(pushedIdleDays, context.staleDays)
+      : contained
+        ? Math.min(context.staleDays, containedDays)
+        : context.staleDays;
+  const idle = merged && !archive ? undefined : idleBlocker(touched, window);
   if (idle) blockers.push(idle);
   return {
     ...findingId("worktree", path, `${head}\0${status.stdout}\0${proof}\0${open?.number ?? ""}`),
     idle,
     category: "worktree",
-    risk: proof ? "low" : "medium",
+    // An archive keeps everything the deletion would lose, but only a merge that holds the commits says they were wanted.
+    risk: proof && !(archive && !merged) ? "low" : "medium",
     action: "delete",
+    ...(archive ? { archive: true as const } : {}),
     title: `${worktreeName(path, context)} (${branch || "unknown branch"})`,
     paths: [path],
     packages: [],
     bytes: 0,
     // The reason states the proof alone; uncommitted files and the like are blockers, so the two never contradict.
-    reason: proof || "No merged pull request or default branch holds its commits",
+    reason: archive
+      ? `${proof}, so its uncommitted work is archived before it is deleted`
+      : proof || "No merged pull request or default branch holds its commits",
     blockers,
     gitDir: commonDir || undefined,
     branch: branch && branch !== "HEAD" ? branch : undefined,
     head: head || undefined,
   };
+}
+
+/**
+ * The newest finished PR of this branch that the checkout descends from. The head test matters because
+ * branch names get reused: a new branch under an old PR's name has no commit in common with it, and its work must
+ * not read as that PR's leftovers. A head this clone never fetched relates to nothing, which leaves the work blocked.
+ */
+async function relatedOver(
+  pullRequests: readonly PullRequest[],
+  branch: string,
+  git: (...args: string[]) => Promise<{ code: number; stdout: string }>,
+): Promise<PullRequest | undefined> {
+  const finished = pullRequests.filter((pr) => pr.state !== "OPEN" && pr.headRefName === branch);
+  for (const pr of finished.sort((a, b) => b.number - a.number)) {
+    if ((await git("merge-base", "--is-ancestor", pr.headRefOid, "HEAD")).code === 0) return pr;
+  }
+  return undefined;
+}
+
+/** Days since the newest file `git status` lists was written. A listed file that is gone counts as nothing. */
+async function editAge(
+  path: string,
+  now: number,
+  git: (...args: string[]) => Promise<{ code: number; stdout: string }>,
+): Promise<number> {
+  const [tracked, untracked] = await Promise.all([
+    git("diff", "HEAD", "--name-only", "-z"),
+    git("ls-files", "-z", "--others", "--exclude-standard"),
+  ]);
+  // A failed listing leaves the edits unknown, so the checkout counts as just touched.
+  if (tracked.code !== 0 || untracked.code !== 0) return 0;
+  let newest = Number.POSITIVE_INFINITY;
+  for (const file of [...tracked.stdout.split("\0"), ...untracked.stdout.split("\0")].filter(Boolean)) {
+    try {
+      newest = Math.min(newest, (now - lstatSync(join(path, file)).mtimeMs) / 86_400_000);
+    } catch {}
+  }
+  return newest;
 }
 
 function relativeToRoot(path: string, roots: readonly string[]): string {

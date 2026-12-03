@@ -21,6 +21,7 @@ import {
   context,
   createPlan,
   emptyOldTrash,
+  expireArchives,
   freeBytes,
   loadConfig,
   type OldTrash,
@@ -75,6 +76,7 @@ const help = `keeper keeps an Arch machine clean. Output is JSON when stdout is 
 Sizes are uncompressed, so btrfs with compression frees less than they show. apply deletes for good, with nothing to
 restore, so the safety lives in what a plan may include: blockers, holds and proof.
 Worktrees are low risk only with proof: a merged PR with the same commit or the same changed files, every commit on the default branch, or a clean tree with every commit on a remote after 1 idle day.
+A worktree whose PR is over but which still holds uncommitted files or commits on no remote is archived to ~/.cache/keeper/archive (unpushed.bundle, uncommitted.patch, untracked.tgz, branch) and then deleted: low risk after 1 idle day when a merged PR holds its commits, medium after --stale-days when the PR was closed unmerged or merged without them. keeper auto deletes archives after archiveDays (30).
 Exit codes: 0 ok, 1 error, 2 usage, 3 needs --yes, 4 plan is entirely stale, 5 partly done: some ids skipped or some items not applied, so scan again, 6 another run holds the lock, so retry.
 Set KEEPER_ACTOR to name yourself in holds, claims and the log.
 Agents: npx skills add cjber/keeper installs the keeper skill, which says when to hold, plan and apply.
@@ -232,12 +234,12 @@ export function schema() {
     risks,
     version: packageJson.version,
     finding:
-      "id, category, risk, action, title, paths, packages, bytes, reason, blockers, explicit, idle (the blocker --stale-days lifts); worktrees add gitDir, branch and head; load findings add cpu and pids; memory stop findings add memory (RAM plus swap bytes), cpu and pids; tmp findings add inodes",
+      "id, category, risk, action, title, paths, packages, bytes, reason, blockers, explicit, idle (the blocker --stale-days lifts); worktrees add gitDir, branch, head and archive (true when apply saves its uncommitted work first); load findings add cpu and pids; memory stop findings add memory (RAM plus swap bytes), cpu and pids; tmp findings add inodes",
     explicit:
       "true means a person has to name the finding's id in `keeper plan`. A plan with no ids never takes it, whatever --max-risk says",
     bytes: "uncompressed size, so a compressing filesystem frees less",
     apply:
-      "deletes for good, with no trash or undo. deleted lists each finding's removed paths and bytes, and the log keeps it. staleReasons says why each stale id was left",
+      "deletes for good, with no trash or undo. deleted lists each finding's removed paths and bytes, plus the archive directory of a worktree that held uncommitted files or unpushed commits (unpushed.bundle, uncommitted.patch, untracked.tgz, branch), and the log keeps it. staleReasons says why each stale id was left",
     eligible: "blockers is empty and action is not report",
     scan: "schemaVersion, scannedAt, categoryScannedAt (when each category was scanned), cached (categories reused), live (categories --cached could not reuse, because they describe this moment), findings, warnings",
     environment: { KEEPER_ACTOR: "name recorded in holds, claims and the log" },
@@ -299,14 +301,16 @@ async function auto(): Promise<{ value: { summary: string } & Record<string, unk
     : undefined;
   // applyPlan deletes the trash an older keeper left, so with nothing to apply auto does it here.
   const oldTrash = outcome ? outcome.oldTrash : await emptyOldTrash(paths);
+  const expired = await expireArchives(ctx);
   const waiting = report.findings.filter((finding) => eligible(finding) && finding.risk !== "low");
   // Copy-on-write filesystems release space when the transaction commits, so a reading after a deletion needs a sync.
   // A busy disk can take far longer to flush, so past two seconds the reading may still miss some of it.
   if (outcome?.deleted.length || oldTrash) await waitFor(["sync", "--file-system", paths.home], 2000);
   const free = await freeBytes(paths.home);
   const waitingBytes = waiting.reduce((sum, finding) => sum + finding.bytes, 0);
+  const gone = expired.length ? ` Deleted ${count(expired.length, "expired archive")}.` : "";
   const old = oldTrash ? ` Deleted the old trash, ${size(oldTrash.bytes)}.` : "";
-  const summary = `Removed ${size(outcome?.bytes ?? 0)}, ${size(free)} free. ${size(waitingBytes)} waits for approval. Sizes are uncompressed.${old}`;
+  const summary = `Removed ${size(outcome?.bytes ?? 0)}, ${size(free)} free. ${size(waitingBytes)} waits for approval. Sizes are uncompressed.${old}${gone}`;
   const low = free < ctx.config.warnFreeGb * 1024 ** 3;
   const warnings = report.warnings;
   if (waitingBytes > 10 * 1024 ** 3 || low || warnings.length) {
@@ -322,6 +326,7 @@ async function auto(): Promise<{ value: { summary: string } & Record<string, unk
       free,
       outcome,
       oldTrash,
+      expiredArchives: expired,
       waiting: waiting.length,
       freshened: freshened.filter((note) => note !== undefined),
       warnings,

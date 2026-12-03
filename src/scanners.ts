@@ -4,7 +4,18 @@ import { lstat, readdir } from "node:fs/promises";
 import { availableParallelism, loadavg } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { alive, type Hold, liveHolds, readLedger } from "./ledger";
-import { ageDays, expandHome, holders, type Paths, type Result, run, sizes, timedOut } from "./system";
+import {
+  ageDays,
+  escapesRoots,
+  expandHome,
+  holders,
+  type Paths,
+  type Result,
+  run,
+  scratchRoots,
+  sizes,
+  timedOut,
+} from "./system";
 import { type Category, categories, count, type Finding, type Risk, type Scan, schemaVersion } from "./types";
 import { coveredDays, readUsage, type UsageLedger } from "./usage";
 
@@ -968,6 +979,18 @@ async function unwritableDirs(roots: readonly string[]): Promise<string[]> {
   return [...new Set([...found.stdout.split("\0").filter(Boolean), ...quotedPaths(found.stderr)])];
 }
 
+const escapesScratch = "resolves outside its scratch root through a symlink, so deleting it could reach other files";
+
+/** Whether a path is on disk, a dangling symlink included. */
+function present(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function scanAgent(context: Context): Promise<Finding[]> {
   const expand = expandHome(context.paths.home);
   const patterns = context.config.agentCachePatterns.map((pattern) => new RegExp(pattern));
@@ -976,16 +999,20 @@ async function scanAgent(context: Context): Promise<Finding[]> {
   );
   const claimed = readLedger(context.paths).claims.map((claim) => claim.path);
   const roots = [...new Set([...context.config.agentRoots.map(expand), ...claimed, ...cached])].filter(
-    (path) => selected(context, findingId("agent", path, "").id) && existsSync(path),
+    (path) => selected(context, findingId("agent", path, "").id) && present(path),
   );
+  const scratch = scratchRoots(context.paths.home, context.config.agentRoots);
   const inspect = (path: string): Finding => {
-    const age = ageDays(path, context.now);
+    // lstat, not stat: a symlink is reaped as itself, and a dangling one has no target to stat.
+    const { mtimeMs } = lstatSync(path);
+    const age = (context.now - mtimeMs) / 86_400_000;
     const blockers: string[] = [];
+    if (escapesRoots(path, scratch)) blockers.push(escapesScratch);
     if (holders(path, context.live)) blockers.push(inUse);
     const idle = idleBlocker(age, context.staleDays);
     if (idle) blockers.push(idle);
     return {
-      ...findingId("agent", path, `${statSync(path).mtimeMs}`),
+      ...findingId("agent", path, `${mtimeMs}`),
       idle,
       category: "agent",
       risk: "low",

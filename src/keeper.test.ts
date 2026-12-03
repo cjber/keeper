@@ -4,6 +4,7 @@ import {
   existsSync,
   linkSync,
   lstatSync,
+  lutimesSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -11,13 +12,14 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cachedScan, categoriesOf, lastKnown } from "./cache";
-import { claimRefusal, health, runCli, schema, scratchRoots } from "./cli";
+import { claimRefusal, health, runCli, schema } from "./cli";
 import { freshen } from "./freshen";
 import { actor, BusyError, type Ledger, readLedger, updateLedger, withLock, writeLedger } from "./ledger";
 import { applyPlan, bulkPlan, context, createPlan, emptyOldTrash, loadConfig, pickById, readPlan } from "./ops";
@@ -37,7 +39,7 @@ import {
   tmpPatterns,
   worktreeDirs,
 } from "./scanners";
-import { defaultPaths, holders, liveFiles, niceness, run, timedOut, waitFor } from "./system";
+import { defaultPaths, holders, liveFiles, niceness, run, scratchRoots, timedOut, waitFor } from "./system";
 import { scheduleFromResults, units } from "./timer";
 import { eligible, type Finding } from "./types";
 
@@ -710,6 +712,66 @@ test("a path that does not exist yet is claimable under a scratch root only, and
     category: "agent",
     action: "delete",
   });
+});
+
+test("a symlinked ancestor that leaves the scratch root is refused at claim, blocked at scan and skipped at delete", async () => {
+  const roots = scratchRoots(home, []);
+  const scratch = join(home, ".cache/agent-scratch");
+  const outside = join(home, "precious");
+  mkdirSync(join(outside, "sub"), { recursive: true });
+  writeFileSync(join(outside, "sub/keep"), "mine");
+  mkdirSync(scratch, { recursive: true });
+  symlinkSync(outside, join(scratch, "link"));
+  const through = join(scratch, "link/sub");
+  expect(claimRefusal(through, home, roots)?.message).toContain("resolves outside");
+  expect(claimRefusal(join(scratch, "link/not-yet"), home, roots)?.message).toContain("resolves outside");
+  // The link itself is scratch that resolves nowhere else, so it stays claimable.
+  expect(claimRefusal(join(scratch, "link"), home, roots)).toBeUndefined();
+  // A ledger written before this check, or a link planted after the claim, still cannot reach the target.
+  age(outside);
+  age(join(outside, "sub"));
+  writeLedger(ctx.paths, { holds: [], claims: [{ path: through, actor: "a", at: "now" }] });
+  const { findings } = await scan(ctx, ["agent"]);
+  const found = findings.find((finding) => finding.paths.includes(through));
+  expect(found?.blockers.join()).toContain("resolves outside");
+  const plan = await createPlan(ctx.paths, [{ ...(found as Finding), blockers: [] }], 7);
+  const applied = await applyPlan(plan, ctx);
+  expect(applied.applied).toHaveLength(0);
+  expect(existsSync(join(outside, "sub/keep"))).toBe(true);
+});
+
+test("a dangling symlink under scratch is reaped as the link, never its target", async () => {
+  const scratch = join(home, ".cache/agent-scratch");
+  mkdirSync(scratch, { recursive: true });
+  const target = join(home, "missing-target");
+  const dangling = join(scratch, "dangling");
+  symlinkSync(target, dangling);
+  lutimesSync(dangling, old, old);
+  expect(claimRefusal(dangling, home, scratchRoots(home, []))).toBeUndefined();
+  writeLedger(ctx.paths, { holds: [], claims: [{ path: dangling, actor: "a", at: "now" }] });
+  const { findings } = await scan(ctx, ["agent"]);
+  const found = findings.find((finding) => finding.paths.includes(dangling));
+  expect(found).toMatchObject({ category: "agent", action: "delete", blockers: [] });
+  // A live symlink to a directory is reaped as itself too, leaving what it pointed at.
+  const kept = join(home, "kept");
+  mkdirSync(kept);
+  writeFileSync(join(kept, "file"), "mine");
+  const live = join(scratch, "live");
+  symlinkSync(kept, live);
+  lutimesSync(live, old, old);
+  writeLedger(ctx.paths, {
+    holds: [],
+    claims: [dangling, live].map((path) => ({ path, actor: "a", at: "now" })),
+  });
+  const both = (await scan(ctx, ["agent"])).findings.filter((finding) =>
+    [dangling, live].includes(finding.paths[0] as string),
+  );
+  expect(both).toHaveLength(2);
+  const applied = await applyPlan(await createPlan(ctx.paths, both, 7), ctx);
+  expect(applied.applied).toHaveLength(2);
+  expect(() => lstatSync(dangling)).toThrow();
+  expect(() => lstatSync(live)).toThrow();
+  expect(readFileSync(join(kept, "file"), "utf8")).toBe("mine");
 });
 
 test("a git clone under a scratch root is claimable, and deleted as claimed scratch", async () => {

@@ -26,7 +26,18 @@ import {
   scan,
   targetIds,
 } from "./scanners";
-import { defaultPaths, expandHome, holders, liveFiles, niceness, type Paths, run, sizes } from "./system";
+import {
+  defaultPaths,
+  escapesRoots,
+  expandHome,
+  holders,
+  liveFiles,
+  niceness,
+  type Paths,
+  run,
+  scratchRoots,
+  sizes,
+} from "./system";
 import {
   bulkEligible,
   eligible,
@@ -457,7 +468,11 @@ async function remove(finding: Finding, ctx: Context, deleted: string[]): Promis
     }
     assertIdle(finding.paths);
   }
+  // Scratch is the one place an agent can plant a symlink in an ancestor, so the real location is checked once more.
+  const scratch = scratchRoots(ctx.paths.home, ctx.config.agentRoots);
   for (const path of finding.paths) {
+    if (finding.category === "agent" && escapesRoots(path, scratch))
+      throw new Error(`${path} resolves outside its scratch root through a symlink, so it was not deleted`);
     await removeTree(ctx.paths, path);
     deleted.push(path);
     if (finding.category === "transcripts") removeEmptyParents(path, ctx.paths.home);

@@ -103,7 +103,7 @@ jobs:
 
       # Trusted publishing: npm checks this workflow's OIDC identity, so there is no token. A version already on npm is
       # skipped, so a rerun after a later step failed does not fail here.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: ${{ !github.event.repository.private }}
         with:
           node-version: 24 # ships npm 11, which trusted publishing needs

@@ -2123,10 +2123,20 @@ test("old Claude Code auto memory is never a transcript", async () => {
     writeFileSync(join(memory, name), "x");
     age(join(memory, name));
   }
-  writeFileSync(join(home, ".claude/projects/q/s.jsonl"), "x");
-  age(join(home, ".claude/projects/q/s.jsonl"));
+  // Only a project's own memory folder is kept: a deeper folder of that name, or a file, is still a transcript.
+  mkdirSync(join(home, ".claude/projects/q/s/memory"), { recursive: true });
+  const transcripts = [
+    ".claude/projects/q/s.jsonl",
+    ".claude/projects/q/s/memory/t.jsonl",
+    ".claude/projects/r/memory",
+  ].map((path) => join(home, path));
+  mkdirSync(join(home, ".claude/projects/r"), { recursive: true });
+  for (const path of transcripts) {
+    writeFileSync(path, "x");
+    age(path);
+  }
   const { findings } = await scan(ctx, ["transcripts"]);
-  expect(findings.flatMap((finding) => finding.paths)).toEqual([join(home, ".claude/projects/q/s.jsonl")]);
+  expect(findings.flatMap((finding) => finding.paths).sort()).toEqual(transcripts.sort());
   await applyPlan(await createPlan(ctx.paths, findings, 7), ctx);
   expect(existsSync(join(memory, "rule.md"))).toBe(true);
   expect(existsSync(join(memory, "MEMORY.md"))).toBe(true);

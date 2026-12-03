@@ -1413,7 +1413,18 @@ async function scanTranscripts(context: Context): Promise<Finding[]> {
         // Claude Code keeps each project's auto memory beside its transcripts. Memory is durable user knowledge that an
         // old mtime only means is settled, so the age rule must never reach it.
         ...(root === ".claude/projects"
-          ? ["-path", join(context.paths.home, root, "*", "memory"), "-prune", "-o"]
+          ? [
+              // find's * also matches "/", so the second -path keeps the prune to a project's own memory folder.
+              "-path",
+              join(context.paths.home, root, "*", "memory"),
+              "!",
+              "-path",
+              join(context.paths.home, root, "*", "*", "memory"),
+              "-type",
+              "d",
+              "-prune",
+              "-o",
+            ]
           : []),
         "-type",
         "f",

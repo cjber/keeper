@@ -34,7 +34,9 @@ export function archiveDir(root: string, worktree: string, gitDir: string | unde
   // A checkout keeps its git dir as <repo>/.git, a bare repo as the repo itself.
   const repo = gitDir ? (basename(gitDir) === ".git" ? basename(dirname(gitDir)) : basename(gitDir)) : "repo";
   const base = join(root, `${repo}_${basename(worktree)}`);
-  return existsSync(base) ? `${base}-${now}` : base;
+  let dest = base;
+  for (let n = 0; existsSync(dest); n++) dest = `${base}-${now}${n ? `-${n}` : ""}`;
+  return dest;
 }
 
 async function must(argv: string[], cwd: string, what: string): Promise<string> {
@@ -50,6 +52,10 @@ async function must(argv: string[], cwd: string, what: string): Promise<string> 
 export async function archiveWorktree(path: string, dest: string, branch: string | undefined, head: string) {
   const git = (...args: string[]) => ["git", "--no-optional-locks", "-C", path, ...args];
   try {
+    // Nested work lives in the submodule's own repository, which none of the parts below read.
+    const gitlinks = await must(git("ls-files", "--stage", "-z"), path, "listing files");
+    if (gitlinks.split("\0").some((entry) => entry.startsWith("160000 ")))
+      throw new Error("submodules are not archived");
     mkdirSync(dest, { recursive: true, mode: 0o700 });
     const parts: string[] = [];
     const ahead = Number(

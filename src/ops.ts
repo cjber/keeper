@@ -476,6 +476,7 @@ async function remove(finding: Finding, ctx: Context, trail: Trail): Promise<voi
     if (finding.paths.length !== 1 || !path || !head)
       throw new Error("a worktree to archive needs one path and a head");
     const dest = archiveDir(ctx.paths.archive, path, gitDir, ctx.now);
+    if (dest === path || dest.startsWith(`${path}/`)) throw new Error("the archive folder lies inside the worktree");
     await archiveWorktree(path, dest, branch, head);
     trail.archive = dest;
   }

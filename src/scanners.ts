@@ -792,7 +792,7 @@ async function inspectWorktree(path: string, context: Context, lookup: PullReque
 }
 
 /**
- * The newest finished PR of this branch that the checkout descends from or sits behind. The head test matters because
+ * The newest finished PR of this branch that the checkout descends from. The head test matters because
  * branch names get reused: a new branch under an old PR's name has no commit in common with it, and its work must
  * not read as that PR's leftovers. A head this clone never fetched relates to nothing, which leaves the work blocked.
  */
@@ -803,8 +803,7 @@ async function relatedOver(
 ): Promise<PullRequest | undefined> {
   const finished = pullRequests.filter((pr) => pr.state !== "OPEN" && pr.headRefName === branch);
   for (const pr of finished.sort((a, b) => b.number - a.number)) {
-    const behind = (await git("merge-base", "--is-ancestor", "HEAD", pr.headRefOid)).code === 0;
-    if (behind || (await git("merge-base", "--is-ancestor", pr.headRefOid, "HEAD")).code === 0) return pr;
+    if ((await git("merge-base", "--is-ancestor", pr.headRefOid, "HEAD")).code === 0) return pr;
   }
   return undefined;
 }

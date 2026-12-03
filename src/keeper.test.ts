@@ -2470,6 +2470,27 @@ test("untracked files past the archive cap stop the removal and leave the worktr
   expect(existsSync(ctx.paths.archive) ? readdirSync(ctx.paths.archive) : []).toEqual([]);
 });
 
+test("archives of same-named worktrees never share a folder", () => {
+  const root = join(home, "archives");
+  const taken: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const dest = archive.archiveDir(root, "/w/same", "/r/repo/.git", 5);
+    mkdirSync(dest, { recursive: true });
+    taken.push(dest);
+  }
+  expect(new Set(taken).size).toBe(3);
+});
+
+test("a worktree holding a submodule is not archived", async () => {
+  const { path, head } = await leftovers("sub");
+  const sub = await worktree("sub-lib");
+  await git(path, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "lib");
+  await git(path, "commit", "-qm", "add lib");
+  const dest = join(home, "sub-archive");
+  await expect(archive.archiveWorktree(path, dest, "b-sub", head)).rejects.toThrow("submodules");
+  expect(existsSync(dest)).toBe(false);
+});
+
 test("a held worktree is never archived or removed", async () => {
   const { path, head } = await leftovers("held");
   const held = { ...ctx, pullRequests: pull("MERGED", head, "b-held") };

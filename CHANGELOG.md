@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-03
+
 - **Finished worktrees are reclaimed even with leftovers.** A worktree whose PR merged or closed used to wait forever
   on uncommitted files or on commits whose branch a squash merge deleted. Apply now saves them to
   `~/.cache/keeper/archive/<repo>_<worktree>/` (`unpushed.bundle`, `uncommitted.patch`, `untracked.tgz`, `branch`),

@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-03
+
 - **`keeper claim` accepts a scratch path that does not exist yet.** Under `~/.cache/agent-scratch` or an agent root you
   can claim first and clone into it after; the claim is recorded and the path is reaped once it exists and is stale.
   Elsewhere a missing path is still refused.

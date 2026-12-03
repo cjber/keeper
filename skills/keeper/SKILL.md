@@ -28,7 +28,7 @@ A clean worktree whose every commit is on a remote is low risk even with an open
 Protect work and declare scratch as you go, because this is how keeper knows intent:
 
 - Leaving a worktree or directory you will return to: `keeper hold PATH --reason "why"`. A hold lasts 1 day at most; hold again the next day if the work continues.
-- Creating scratch outside a repo: `keeper claim PATH`.
+- Creating scratch outside a repo: `keeper claim PATH`. Under `~/.cache/agent-scratch` the path may not exist yet, so claim first, then clone or create it.
 - Set `KEEPER_ACTOR` to your session name so `keeper log` shows who did what.
 - Exit code 6 means another run holds the lock, so wait and retry.
 

@@ -28,7 +28,7 @@ import {
   readPlan,
 } from "./ops";
 import { defaultAppStaleDays, defaultStaleDays, primaryCheckouts, targetIds } from "./scanners";
-import { defaultPaths, expandHome, run, waitFor } from "./system";
+import { defaultPaths, run, scopedLocation, scratchRoots, waitFor } from "./system";
 import { installCron, installSystemd, lastServiceResult, removeSchedule, scheduleStatus } from "./timer";
 import {
   bulkEligible,
@@ -192,11 +192,6 @@ export function measure(finding: Finding): string {
   return "?";
 }
 
-/** Where agents keep clones and other scratch: always ~/.cache/agent-scratch, plus the configured agent roots. */
-export function scratchRoots(home: string, agentRoots: readonly string[]): string[] {
-  return [join(home, ".cache/agent-scratch"), ...agentRoots.map(expandHome(home))];
-}
-
 /**
  * Why a path cannot be claimed, or undefined when it can. Claims become deletable, so a slip here must not be able to
  * take a home directory or a project with it. A repository is claimable only inside a scratch root, where agents are
@@ -211,6 +206,11 @@ export function claimRefusal(
   if (path === "/" || home === path || home.startsWith(`${path}/`))
     return { message: `${path} is too broad to claim`, next: "keeper claim PATH with a single scratch directory" };
   const inScratch = roots.some((root) => path === root || path.startsWith(`${root}/`));
+  if (inScratch && !scopedLocation(path, roots))
+    return {
+      message: `${path} resolves outside its scratch root (${roots.join(", ")}) through a symlink`,
+      next: "claim the real path under ~/.cache/agent-scratch/NAME instead",
+    };
   if (!existsSync(path) && !inScratch)
     return {
       message: `${path} does not exist and is outside a scratch root (${roots.join(", ")})`,

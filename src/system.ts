@@ -1,16 +1,18 @@
 import { randomBytes } from "node:crypto";
 import {
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 export interface Result {
   code: number;
@@ -120,6 +122,54 @@ export function defaultPaths(home = homedir(), env: Record<string, string | unde
 
 export function expandHome(home: string): (path: string) => string {
   return (path) => (path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path);
+}
+
+/** Where agents keep clones and other scratch: always ~/.cache/agent-scratch, plus the configured agent roots. */
+export function scratchRoots(home: string, agentRoots: readonly string[]): string[] {
+  return [join(home, ".cache/agent-scratch"), ...agentRoots.map(expandHome(home))];
+}
+
+/**
+ * A path with every symlink followed, whether or not it exists yet: the real path of its deepest existing ancestor
+ * plus the missing remainder. A dangling symlink on the way is followed to where it points, so a directory created
+ * there later is still resolved. Throws on a loop.
+ */
+function realPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+  }
+  const parent = dirname(path);
+  try {
+    if (lstatSync(path).isSymbolicLink()) return realPath(resolve(parent, readlinkSync(path)));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return parent === path ? path : join(realPath(parent), basename(path));
+}
+
+/**
+ * Where deleting `path` really lands, or undefined when that is outside the scratch roots it sits in. Only a path
+ * lexically inside a root is judged; any other path is returned as it is. It is deleted as itself, never through a
+ * final symlink, so a symlink there is safe and only its ancestors are resolved. A symlinked ancestor can point
+ * anywhere, and a path that cannot be resolved counts as outside. Roots are the configured boundary, so a root that is
+ * itself a symlink is followed. Deleting the returned location rather than `path` leaves a symlink swapped in after the
+ * check no ancestor to follow.
+ */
+export function scopedLocation(path: string, roots: readonly string[]): string | undefined {
+  if (!roots.some((root) => path === root || path.startsWith(`${root}/`))) return path;
+  try {
+    const location = join(realPath(dirname(path)), basename(path));
+    const inside = roots.some((root) => {
+      const real = realPath(root);
+      return location === real || location.startsWith(`${real}/`);
+    });
+    return inside ? location : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Every path a running process holds as its cwd or an open file. Unreadable processes belong to other users. */

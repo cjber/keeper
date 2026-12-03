@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.9.8] - 2026-12-03
+
 - **Claimed scratch can no longer delete through a symlink.** A claim whose path passes through a symlink that leaves
   `~/.cache/agent-scratch` or an agent root is refused, and one already recorded is blocked at scan and skipped at
   delete, judged on the real path each time. A dangling symlink under scratch is now reaped as the link itself, never

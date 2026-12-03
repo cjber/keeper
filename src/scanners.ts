@@ -6,12 +6,12 @@ import { basename, dirname, join, resolve } from "node:path";
 import { alive, type Hold, liveHolds, readLedger } from "./ledger";
 import {
   ageDays,
-  escapesRoots,
   expandHome,
   holders,
   type Paths,
   type Result,
   run,
+  scopedLocation,
   scratchRoots,
   sizes,
   timedOut,
@@ -1007,7 +1007,7 @@ async function scanAgent(context: Context): Promise<Finding[]> {
     const { mtimeMs } = lstatSync(path);
     const age = (context.now - mtimeMs) / 86_400_000;
     const blockers: string[] = [];
-    if (escapesRoots(path, scratch)) blockers.push(escapesScratch);
+    if (!scopedLocation(path, scratch)) blockers.push(escapesScratch);
     if (holders(path, context.live)) blockers.push(inUse);
     const idle = idleBlocker(age, context.staleDays);
     if (idle) blockers.push(idle);

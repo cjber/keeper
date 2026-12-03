@@ -28,13 +28,13 @@ import {
 } from "./scanners";
 import {
   defaultPaths,
-  escapesRoots,
   expandHome,
   holders,
   liveFiles,
   niceness,
   type Paths,
   run,
+  scopedLocation,
   scratchRoots,
   sizes,
 } from "./system";
@@ -468,12 +468,13 @@ async function remove(finding: Finding, ctx: Context, deleted: string[]): Promis
     }
     assertIdle(finding.paths);
   }
-  // Scratch is the one place an agent can plant a symlink in an ancestor, so the real location is checked once more.
+  // Scratch is the one place an agent can plant a symlink in an ancestor, so the real location is resolved once more and that is what gets deleted.
   const scratch = scratchRoots(ctx.paths.home, ctx.config.agentRoots);
   for (const path of finding.paths) {
-    if (finding.category === "agent" && escapesRoots(path, scratch))
+    const location = finding.category === "agent" ? scopedLocation(path, scratch) : path;
+    if (!location)
       throw new Error(`${path} resolves outside its scratch root through a symlink, so it was not deleted`);
-    await removeTree(ctx.paths, path);
+    await removeTree(ctx.paths, location);
     deleted.push(path);
     if (finding.category === "transcripts") removeEmptyParents(path, ctx.paths.home);
   }

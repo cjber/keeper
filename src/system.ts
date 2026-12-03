@@ -151,20 +151,24 @@ function realPath(path: string): string {
 }
 
 /**
- * Whether deleting `path` could reach outside the scratch roots it sits in. Only a path lexically inside a root is
- * judged. It is deleted as itself, never through a final symlink, so a symlink there is safe and only its ancestors
- * are resolved. A symlinked ancestor can point anywhere, and a path that cannot be resolved counts as outside.
+ * Where deleting `path` really lands, or undefined when that is outside the scratch roots it sits in. Only a path
+ * lexically inside a root is judged; any other path is returned as it is. It is deleted as itself, never through a
+ * final symlink, so a symlink there is safe and only its ancestors are resolved. A symlinked ancestor can point
+ * anywhere, and a path that cannot be resolved counts as outside. Roots are the configured boundary, so a root that is
+ * itself a symlink is followed. Deleting the returned location rather than `path` leaves a symlink swapped in after the
+ * check no ancestor to follow.
  */
-export function escapesRoots(path: string, roots: readonly string[]): boolean {
-  if (!roots.some((root) => path === root || path.startsWith(`${root}/`))) return false;
+export function scopedLocation(path: string, roots: readonly string[]): string | undefined {
+  if (!roots.some((root) => path === root || path.startsWith(`${root}/`))) return path;
   try {
     const location = join(realPath(dirname(path)), basename(path));
-    return !roots.some((root) => {
+    const inside = roots.some((root) => {
       const real = realPath(root);
       return location === real || location.startsWith(`${real}/`);
     });
+    return inside ? location : undefined;
   } catch {
-    return true;
+    return undefined;
   }
 }
 

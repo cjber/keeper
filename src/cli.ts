@@ -28,7 +28,7 @@ import {
   readPlan,
 } from "./ops";
 import { defaultAppStaleDays, defaultStaleDays, primaryCheckouts, targetIds } from "./scanners";
-import { defaultPaths, escapesRoots, run, scratchRoots, waitFor } from "./system";
+import { defaultPaths, run, scopedLocation, scratchRoots, waitFor } from "./system";
 import { installCron, installSystemd, lastServiceResult, removeSchedule, scheduleStatus } from "./timer";
 import {
   bulkEligible,
@@ -206,7 +206,7 @@ export function claimRefusal(
   if (path === "/" || home === path || home.startsWith(`${path}/`))
     return { message: `${path} is too broad to claim`, next: "keeper claim PATH with a single scratch directory" };
   const inScratch = roots.some((root) => path === root || path.startsWith(`${root}/`));
-  if (inScratch && escapesRoots(path, roots))
+  if (inScratch && !scopedLocation(path, roots))
     return {
       message: `${path} resolves outside its scratch root (${roots.join(", ")}) through a symlink`,
       next: "claim the real path under ~/.cache/agent-scratch/NAME instead",

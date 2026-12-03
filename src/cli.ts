@@ -60,7 +60,7 @@ const help = `keeper keeps an Arch machine clean. Output is JSON when stdout is 
   keeper apply PLAN --yes        rescan, then apply what is unchanged; removals are deleted at once, for good
   keeper hold PATH --reason R [--days N]
                                  protect a path you will return to (1 day at most; --days N shortens it)
-  keeper claim PATH              declare your own scratch as disposable once stale
+  keeper claim PATH              declare your own scratch (may not exist yet) as disposable once stale
   keeper release PATH            drop your hold or claim on a path
   keeper status                  holds, schedule, last run and what needs attention
   keeper log                     recent mutations and who made them
@@ -200,7 +200,8 @@ export function scratchRoots(home: string, agentRoots: readonly string[]): strin
 /**
  * Why a path cannot be claimed, or undefined when it can. Claims become deletable, so a slip here must not be able to
  * take a home directory or a project with it. A repository is claimable only inside a scratch root, where agents are
- * told to put their clones.
+ * told to put their clones. A path that does not exist yet is recorded as is, so an agent can claim scratch and then clone
+ * into it; that is accepted only inside a scratch root, because nothing can show yet that it is not a project.
  */
 export function claimRefusal(
   path: string,
@@ -209,7 +210,13 @@ export function claimRefusal(
 ): { message: string; next: string } | undefined {
   if (path === "/" || home === path || home.startsWith(`${path}/`))
     return { message: `${path} is too broad to claim`, next: "keeper claim PATH with a single scratch directory" };
-  if (existsSync(join(path, ".git/HEAD")) && !roots.some((root) => path.startsWith(`${root}/`)))
+  const inScratch = roots.some((root) => path === root || path.startsWith(`${root}/`));
+  if (!existsSync(path) && !inScratch)
+    return {
+      message: `${path} does not exist and is outside a scratch root (${roots.join(", ")})`,
+      next: "create it first, or claim a path under ~/.cache/agent-scratch/NAME",
+    };
+  if (existsSync(join(path, ".git/HEAD")) && !inScratch)
     return {
       message: `${path} is a git repository outside a scratch root (${roots.join(", ")}); claim refuses repositories`,
       next: "clone scratch into ~/.cache/agent-scratch/NAME and claim that, or keeper hold PATH --reason R to keep it",
@@ -429,7 +436,6 @@ async function dispatch(
       const [target] = rest;
       if (!target) throw new UsageError("usage: keeper claim PATH");
       const path = resolve(target);
-      if (!existsSync(path)) throw new UsageError(`${path} does not exist`);
       const refusal = claimRefusal(path, paths.home, scratchRoots(paths.home, loadConfig(paths).agentRoots));
       if (refusal) throw new UsageError(refusal.message, refusal.next);
       const claim: Claim = { path, actor: actor(), at: new Date().toISOString() };

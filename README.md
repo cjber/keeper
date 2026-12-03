@@ -218,7 +218,7 @@ actually sampled to judge every unseen app against it. With no samples at all, a
 | `keeper plan` | Saves a plan of eligible findings. Apps and personal files need their id or path. Add `--max-risk medium` once medium risk is approved |
 | `keeper apply PLAN --yes` | Rescans, then applies what is unchanged. Removals are deleted for good |
 | `keeper hold PATH --reason R` | Protects a path for 1 day at most; `--days N` shortens it |
-| `keeper claim PATH` | Declares your own scratch disposable once stale. A git clone is claimable only under `~/.cache/agent-scratch` or an agent root. Claims record the Codex session when one is available, but they are not leases: use `keeper hold PATH --reason R` while active work must be protected |
+| `keeper claim PATH` | Declares your own scratch disposable once stale. The path may not exist yet, under `~/.cache/agent-scratch` or an agent root, so you can claim and then clone; keeper records it and reaps it once it appears. A git clone is claimable only under `~/.cache/agent-scratch` or an agent root. Claims record the Codex session when one is available, but they are not leases: use `keeper hold PATH --reason R` while active work must be protected |
 | `keeper release PATH` | Drops a hold or claim |
 | `keeper log` | Shows recent mutations and who made them |
 | `keeper history` | Free space readings and the events that changed it, over 30 days or `--days N` |

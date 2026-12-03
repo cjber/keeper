@@ -690,8 +690,26 @@ test("claims refuse home, its parents and repositories outside a scratch root", 
   const refused = claimRefusal(repo, home, roots);
   expect(refused?.message).toContain("is a git repository outside a scratch root");
   expect(refused?.next).toContain("~/.cache/agent-scratch/NAME");
+  mkdirSync(join(home, "scratch"));
   expect(claimRefusal(join(home, "scratch"), home, roots)).toBeUndefined();
   expect(claimRefusal(join(home, ".cache/agent-scratch"), home, roots)).toBeUndefined();
+});
+
+test("a path that does not exist yet is claimable under a scratch root only, and is reaped once it appears", async () => {
+  const roots = scratchRoots(home, []);
+  const later = join(home, ".cache/agent-scratch/later");
+  expect(claimRefusal(later, home, roots)).toBeUndefined();
+  expect(claimRefusal(join(home, "nowhere"), home, roots)?.message).toContain("does not exist and is outside");
+  writeLedger(ctx.paths, { holds: [], claims: [{ path: later, actor: "a", at: "now" }] });
+  expect((await scan(ctx, ["agent"])).findings).toEqual([]);
+  mkdirSync(later, { recursive: true });
+  writeFileSync(join(later, "file"), "work");
+  age(later);
+  const { findings } = await scan(ctx, ["agent"]);
+  expect(findings.find((finding) => finding.paths.includes(later))).toMatchObject({
+    category: "agent",
+    action: "delete",
+  });
 });
 
 test("a git clone under a scratch root is claimable, and deleted as claimed scratch", async () => {

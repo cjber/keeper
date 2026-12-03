@@ -2116,6 +2116,32 @@ test("emptied transcript folders go too, and everything else stays", async () =>
   expect(existsSync(join(home, ".claude/projects/keep"))).toBe(true);
 });
 
+test("old Claude Code auto memory is never a transcript", async () => {
+  const memory = join(home, ".claude/projects/q/memory");
+  mkdirSync(memory, { recursive: true });
+  for (const name of ["MEMORY.md", "rule.md"]) {
+    writeFileSync(join(memory, name), "x");
+    age(join(memory, name));
+  }
+  // Only a project's own memory folder is kept: a deeper folder of that name, or a file, is still a transcript.
+  mkdirSync(join(home, ".claude/projects/q/s/memory"), { recursive: true });
+  const transcripts = [
+    ".claude/projects/q/s.jsonl",
+    ".claude/projects/q/s/memory/t.jsonl",
+    ".claude/projects/r/memory",
+  ].map((path) => join(home, path));
+  mkdirSync(join(home, ".claude/projects/r"), { recursive: true });
+  for (const path of transcripts) {
+    writeFileSync(path, "x");
+    age(path);
+  }
+  const { findings } = await scan(ctx, ["transcripts"]);
+  expect(findings.flatMap((finding) => finding.paths).sort()).toEqual(transcripts.sort());
+  await applyPlan(await createPlan(ctx.paths, findings, 7), ctx);
+  expect(existsSync(join(memory, "rule.md"))).toBe(true);
+  expect(existsSync(join(memory, "MEMORY.md"))).toBe(true);
+});
+
 async function behindCheckout(name: string): Promise<{ main: string; other: string }> {
   await worktree(name);
   const main = join(home, `${name}-main`);

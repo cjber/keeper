@@ -12,6 +12,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **`keeper claim` accepts a scratch path that does not exist yet.** Under `~/.cache/agent-scratch` or an agent root you
   can claim first and clone into it after; the claim is recorded and the path is reaped once it exists and is stale.
   Elsewhere a missing path is still refused.
+- **The `transcripts` cleanup no longer deletes Claude Code memory.** It matched every file over 14 days old under
+  `~/.claude/projects`, including each project's `memory/` folder, so the hourly run removed saved memories once they
+  went 14 days without an edit while `MEMORY.md` still listed them. Memory folders are now skipped; transcripts are
+  still removed.
 
 ## [0.9.5] - 2026-12-03
 

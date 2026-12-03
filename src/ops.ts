@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { archiveDir, archiveWorktree, expireArchives as expireOlder } from "./archive";
 import { forget, forgetUnder } from "./cache";
 import { audit, withLock } from "./ledger";
 import type { Config, Context } from "./scanners";
@@ -302,6 +303,14 @@ export interface Deleted {
    * partway records 0, because its share is unknown.
    */
   bytes: number;
+  /** Where a worktree's uncommitted files and unpushed commits were saved before it was deleted. */
+  archive?: string;
+}
+
+/** What one removal leaves behind besides the deleted paths. */
+interface Trail {
+  deleted: string[];
+  archive?: string;
 }
 
 export interface Outcome {
@@ -456,17 +465,34 @@ function assertIdle(paths: readonly string[]): void {
  * matter run right before: the delete hook for a worktree, then whether a running process has its cwd or an open file
  * inside any path, which the scan judged but which can have changed since.
  */
-async function remove(finding: Finding, ctx: Context, deleted: string[]): Promise<void> {
+async function remove(finding: Finding, ctx: Context, trail: Trail): Promise<void> {
   const { gitDir, branch, head } = finding;
   const hook = ctx.config.deleteHook;
-  // Checked before the hook, which may drop external state, and again after it, which can take a while.
+  const { deleted } = trail;
+  // Checked before the archive and the hook, which may drop external state, and again after them, which can take a while.
   assertIdle(finding.paths);
-  if (gitDir && hook) {
-    for (const path of finding.paths) {
-      const error = await runDeleteHook(expandHome(ctx.paths.home)(hook), path);
-      if (error) throw new Error(error);
+  if (finding.archive) {
+    const [path] = finding.paths;
+    if (finding.paths.length !== 1 || !path || !head)
+      throw new Error("a worktree to archive needs one path and a head");
+    const dest = archiveDir(ctx.paths.archive, path, gitDir, ctx.now);
+    await archiveWorktree(path, dest, branch, head);
+    trail.archive = dest;
+  }
+  try {
+    if (gitDir && hook) {
+      for (const path of finding.paths) {
+        const error = await runDeleteHook(expandHome(ctx.paths.home)(hook), path);
+        if (error) throw new Error(error);
+      }
     }
+    // The archive is only complete while nothing writes to the worktree, so this runs right before the deletion.
     assertIdle(finding.paths);
+  } catch (error) {
+    // Nothing was deleted, so the archive describes a worktree that still exists, and the next attempt makes its own.
+    if (trail.archive) rmSync(trail.archive, { recursive: true, force: true });
+    trail.archive = undefined;
+    throw error;
   }
   // Scratch is the one place an agent can plant a symlink in an ancestor, so the real location is resolved once more and that is what gets deleted.
   const scratch = scratchRoots(ctx.paths.home, ctx.config.agentRoots);
@@ -482,11 +508,7 @@ async function remove(finding: Finding, ctx: Context, deleted: string[]): Promis
 }
 
 /** What a finding did besides deleting: processes reniced and processes stopped. */
-async function execute(
-  finding: Finding,
-  ctx: Context,
-  deleted: string[],
-): Promise<{ reniced: number; stopped: number }> {
+async function execute(finding: Finding, ctx: Context, trail: Trail): Promise<{ reniced: number; stopped: number }> {
   if (finding.action === "stop") {
     let stopped = 0;
     for (const pid of finding.pids ?? []) if (await stop(pid)) stopped++;
@@ -511,7 +533,7 @@ async function execute(
     return { reniced, stopped: 0 };
   }
   if (finding.action === "delete") {
-    await remove(finding, ctx, deleted);
+    await remove(finding, ctx, trail);
     return { reniced: 0, stopped: 0 };
   }
   if (finding.action === "truncate") {
@@ -620,19 +642,22 @@ async function applyUnlocked(plan: Plan, ctx: Context, measured: ReadonlyMap<str
       outcome.staleReasons[findingId] = "gone since the plan";
       continue;
     }
-    const deleted: string[] = [];
+    const trail: Trail = { deleted: [] };
+    const { deleted } = trail;
     try {
       // Measured standalone before the lock, per finding: see `measuredFreed`. Non-delete actions keep their size.
       const freed = finding.action === "delete" ? (measured.get(findingId) ?? 0) : finding.bytes;
-      const done = await execute(finding, ctx, deleted);
+      const done = await execute(finding, ctx, trail);
       outcome.applied.push(findingId);
       outcome.bytes += freed;
       outcome.reniced += done.reniced;
       outcome.stopped += done.stopped;
-      if (deleted.length) outcome.deleted.push({ id: findingId, paths: deleted, bytes: freed });
+      if (deleted.length || trail.archive)
+        outcome.deleted.push({ id: findingId, paths: deleted, bytes: freed, archive: trail.archive });
     } catch (error) {
       outcome.failed.push({ id: findingId, error: String(error) });
-      if (deleted.length) outcome.deleted.push({ id: findingId, paths: deleted, bytes: 0 });
+      if (deleted.length || trail.archive)
+        outcome.deleted.push({ id: findingId, paths: deleted, bytes: 0, archive: trail.archive });
     }
   }
   forgetUnder(
@@ -640,6 +665,15 @@ async function applyUnlocked(plan: Plan, ctx: Context, measured: ReadonlyMap<str
     outcome.deleted.flatMap((entry) => entry.paths),
   );
   return outcome;
+}
+
+/** Deletes the archives older than the configured days, and logs the ones it deleted. */
+export function expireArchives(ctx: Context): Promise<string[]> {
+  return withLock(ctx.paths, async () => {
+    const expired = expireOlder(ctx.paths.archive, ctx.config.archiveDays, ctx.now);
+    if (expired.length) audit(ctx.paths, "expire-archives", { expired });
+    return expired;
+  });
 }
 
 /** A transaction manifest from the trash an older keeper kept. */

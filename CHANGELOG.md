@@ -7,6 +7,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+- **Finished worktrees are reclaimed even with leftovers.** A worktree whose PR merged or closed used to wait forever
+  on uncommitted files or on commits whose branch a squash merge deleted. Apply now saves them to
+  `~/.cache/keeper/archive/<repo>_<worktree>/` (`unpushed.bundle`, `uncommitted.patch`, `untracked.tgz`, `branch`),
+  verifies the parts, then deletes the worktree. A merged PR that holds the commits is low risk after 1 idle day; a closed
+  PR, or a merged one that lacks some commits, is medium after `--stale-days`. The archive path is in `deleted` and the
+  log, and `keeper auto` removes archives after `archiveDays` (default 30).
+
 ## [0.9.8] - 2026-12-03
 
 - **Claimed scratch can no longer delete through a symlink.** A claim whose path passes through a symlink that leaves

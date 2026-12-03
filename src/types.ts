@@ -69,6 +69,11 @@ export interface Finding {
    * them, because a person deciding "medium risk is fine" has not seen which game data or app it would remove.
    */
   explicit?: true;
+  /**
+   * A worktree whose pull request is over but which still holds uncommitted files or commits on no remote. Apply saves
+   * them to an archive before deleting it, so nothing is lost.
+   */
+  archive?: true;
   /** The directories keeper cannot write inside the paths, which stop a removal partway: how many, and the first. */
   unwritable?: { first: string; count: number };
   /** Git common dir, so deleting the worktree also prunes its metadata. */

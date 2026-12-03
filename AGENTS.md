@@ -14,6 +14,7 @@ Finds disposable data on an Arch machine and removes it through a reviewable pla
 ## Layout
 
 - `src/scanners.ts`: read-only findings and their blockers
+- `src/archive.ts`: saves and expires the archive a worktree gets before deletion
 - `src/ops.ts`: plans, apply and deletion, and emptying the trash older versions kept
 - `src/ledger.ts`: holds, claims, audit log, lock
 - `src/usage.ts`: last-seen ledger of running executables, folded to packages; written by `keeper sample`, read by `apps`; coverage comes from the hours actually sampled, never from `since`
@@ -35,6 +36,7 @@ Finds disposable data on an Arch machine and removes it through a reviewable pla
 - `large` and `duplicates` skip application trees: Wine prefixes, Steam, Lutris, Heroic, GOG, `~/Games` style libraries, flatpak data, VM stores, and any directory holding an install marker. A duplicate is offered only across different top-level personal document folders.
 - Apps are only packages with a `.desktop` launcher. A CLI-only package is out of scope, because the hourly sample rarely catches short-lived tools and daemons run as other users.
 - A merged PR proves a worktree only when its head is the local commit, or holds it as an ancestor while the checkout has unpushed commits, because branch names get reused. A PR rebased before merging proves it instead when every file the local commits changed is identical in its merge commit. A branch folded into another PR is proven by any merged PR whose head holds it as an ancestor while the checkout has unpushed commits, once that PR's merge commit is on the default branch. Commits cherry-picked into such a PR count as held when `git cherry` finds a patch-equivalent for each of them. Only these proofs outrun the age window: a branch just cut from main is contained in main too, so a contained checkout waits one idle day instead of the full window.
+- A worktree whose PR is over (merged, or closed unmerged) and that holds uncommitted files or commits on no remote carries `archive` instead of those blockers. Apply saves them under `paths.archive`, verifies, and only then deletes; a failure after the archive removes it, because nothing was deleted. Every other blocker still applies. Low risk needs a merged PR that holds the commits; closed or non-proving PRs are medium.
 - keeper never starts an LLM. The calling agent judges, and a hold is the only verdict it can give, so judgement can add a blocker but never clear one.
 - An agent's hold beats every scanner. Mutations go through `withLock` and write to the audit log.
 - `apply` deletes for good, with no trash. Right before each deletion it re-checks for a live process and a mount

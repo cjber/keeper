@@ -171,6 +171,8 @@ export async function cachedScan(
       entry &&
       !entry.incomplete &&
       (!context.sizeBlocked || entry.sizedBlocked) &&
+      // A finished scan is stamped after the clock of a run that started before it ended, so its age can be negative.
+      maxAge[category] > 0 &&
       context.now - Date.parse(entry.scannedAt) < maxAge[category] * minute
     );
   };

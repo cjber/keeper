@@ -15,7 +15,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   worktree records instead of starting git once per checkout.
 - **`keeper auto` stays a light background job.** It runs two git and du children at a time instead of twelve, and the
   check for commits cherry-picked into another PR runs `git cherry` only for PRs whose head this clone holds and whose
-  merge reached the default branch, comparing only the local commits.
+  merge reached the default branch, comparing only the local commits. A fetch that hangs on a dead connection is
+  stopped after ten minutes instead of holding one of those two slots.
+- **Commits cherry-picked into a PR are recognised in more histories.** A PR that holds some local commits as they are
+  and the rest as cherry-picks now proves the worktree, and so does a branch whose history starts on this machine.
+- **`--cached` never reuses a load or memory reading.** A slow scan finishing after the next run started could make one
+  look fresh.
 
 ## [0.10.0] - 2026-12-03
 

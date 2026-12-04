@@ -2,6 +2,12 @@ import { run } from "./system";
 import { count } from "./types";
 
 /**
+ * A fetch stuck on a dead connection never exits, and it would hold one of the few child slots `keeper auto` runs with,
+ * stalling every scan behind it. Ten minutes outlasts any fetch that is still moving; a stopped one waits for the next run.
+ */
+const fetchTimeoutMs = 10 * 60_000;
+
+/**
  * Returns a checkout to its default branch and fast-forwards it. It never resets, rebases or stashes, and leaves
  * everything alone when tracked files changed or the branch holds commits nothing else has. Returns what it did.
  */
@@ -12,7 +18,8 @@ export async function freshen(repo: string): Promise<string | undefined> {
     git("rev-parse", "--path-format=absolute", "--git-common-dir"),
   ]);
   if (gitDir.code !== 0 || gitDir.stdout !== commonDir.stdout) return undefined;
-  if ((await git("fetch", "--quiet", "--prune", "origin")).code !== 0) return `${repo}: fetch failed`;
+  if ((await run(["git", "-C", repo, "fetch", "--quiet", "--prune", "origin"], undefined, fetchTimeoutMs)).code !== 0)
+    return `${repo}: fetch failed`;
   const remote = (await git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")).stdout;
   if (!remote) return undefined;
   const mainline = remote.replace(/^origin\//, "");

@@ -658,11 +658,13 @@ async function findMerged(
   if (!mainline) return undefined;
   const landed = pullRequests.filter((pr) => pr.state === "MERGED" && pr.mergeCommit?.oid);
   const [own, merges] = await Promise.all([
-    git("rev-list", "HEAD", "--not", "--remotes"),
+    git("rev-list", "--parents", "HEAD", "--not", "--remotes"),
     git("rev-list", "--merges", "--max-count=1", "HEAD", "--not", "--remotes"),
   ]);
   if (own.code !== 0) return undefined;
-  const owned = own.stdout.split("\n").filter(Boolean);
+  // The local commits hold no merge when byPatch is set, so they form one line, and the oldest one's parent, which a
+  // remote holds, is where the local work starts. A history that starts on this machine has no such parent.
+  const start = own.stdout.split("\n").filter(Boolean).at(-1)?.split(" ")[1];
   // git cherry skips merge commits, so a merge's own resolution has no patch id to find in a PR.
   const byPatch = merges.code === 0 && !merges.stdout;
   // A repo can have a thousand merged PRs, so the cheap ancestry checks run for all of them before any git cherry, which
@@ -676,23 +678,28 @@ async function findMerged(
     if (ancestor === 0) return pr;
     patchCandidates.push(pr);
   }
-  for (const pr of patchCandidates) if (await holdsByPatch(pr, git, owned)) return pr;
+  for (const pr of patchCandidates) if (await holdsByPatch(pr, git, start)) return pr;
   return undefined;
 }
 
 /**
- * git cherry marks a commit "-" when the head holds one with the same patch id, and "+" when it does not. The limit is
- * the commit the local work starts from, so only the local commits are compared, not the default branch beneath them.
- * The local commits hold no merge here, so they form one line and the oldest one's parent is on a remote.
+ * git cherry lists the local commits the head does not reach, marking one "-" when the head holds a commit with the same
+ * patch id and "+" when it does not, so the head holds them all when none is "+". The limit is the commit the local work
+ * starts from, so only the local commits are compared, not the default branch beneath them.
  */
 async function holdsByPatch(
   pr: PullRequest,
   git: (...args: string[]) => Promise<{ code: number; stdout: string }>,
-  owned: readonly string[],
+  start: string | undefined,
 ): Promise<boolean> {
-  const cherry = await git("cherry", pr.headRefOid, "HEAD", `${owned.at(-1)}^`);
-  const marked = cherry.stdout.split("\n").filter(Boolean);
-  return cherry.code === 0 && marked.length === owned.length && marked.every((line) => line.startsWith("- "));
+  const cherry = await git("cherry", pr.headRefOid, "HEAD", ...(start ? [start] : []));
+  return (
+    cherry.code === 0 &&
+    cherry.stdout
+      .split("\n")
+      .filter(Boolean)
+      .every((line) => line.startsWith("- "))
+  );
 }
 
 /** Every file changed since HEAD forked from the merge commit's history is identical in the merge commit. */

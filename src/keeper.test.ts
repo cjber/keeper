@@ -242,6 +242,22 @@ test("a commit only on this machine blocks the worktree", async () => {
   expect(report.findings[0]?.blockers).toContain("1 commit on no remote, push it to keep the work");
 });
 
+test("worktrees git records with relative paths are found and judged like any other", async () => {
+  const known = await worktree("relative");
+  const main = join(home, "relative-main");
+  const path = join(main, ".claude/worktrees/wf_1");
+  await git(main, "worktree", "add", "-q", "--relative-paths", "-b", "worktree-wf_1", path);
+  await git(main, "worktree", "repair", "--relative-paths");
+  expect(readFileSync(join(known, ".git"), "utf8")).toStartWith("gitdir: ../");
+  expect(readFileSync(join(main, ".git/worktrees/wf_1/gitdir"), "utf8")).toStartWith("../");
+  age(path);
+  age(join(main, ".git/worktrees/wf_1/logs/HEAD"));
+  const report = await scan(ctx, ["worktree"]);
+  const by = (target: string) => report.findings.filter((finding) => finding.paths[0] === target);
+  expect(by(known)).toHaveLength(1);
+  expect(by(path)[0]?.blockers).toEqual([]);
+});
+
 test("build output is found in a dirty worktree only when ignored", async () => {
   const path = await worktree("build");
   writeFileSync(join(path, "wip"), "keep me");
@@ -1077,6 +1093,8 @@ test("load is sampled for a full second, and --cached says load is always scanne
   const report = await cachedScan(hot, { reuse: true, only: ["load", "tmp"] });
   expect(report.live).toEqual(["load"]);
   expect((await cachedScan(hot, { reuse: false, only: ["load"] })).live).toEqual([]);
+  // A slow scan is stamped when it finished, after the next run's clock, which must not make a load reading reusable.
+  expect((await cachedScan({ ...hot, now: hot.now - 1 }, { only: ["load"] })).cached).toEqual([]);
 });
 
 test("a flag the command does not take is refused rather than dropped", async () => {
@@ -1642,6 +1660,63 @@ test("commits cherry-picked into a merged PR are proven by their patch ids, not 
   await git(path, "reset", "-q", "--hard", "side");
   const side = await scan({ ...ctx, pullRequests: both }, ["worktree"]);
   expect(side.findings[0]).toMatchObject({ risk: "low", blockers: [] });
+});
+
+test("a PR holding some local commits as they are and the rest by patch id proves the checkout", async () => {
+  const path = await worktree("mixed");
+  const main = join(home, "mixed-main");
+  writeFileSync(join(path, "file"), "first");
+  await git(path, "commit", "-qam", "first");
+  const first = await git(path, "rev-parse", "HEAD");
+  writeFileSync(join(path, "second"), "second");
+  await git(path, "add", ".");
+  await git(path, "commit", "-qm", "second");
+  const second = await git(path, "rev-parse", "HEAD");
+  // The PR branch starts from the first local commit itself and cherry-picks the second onto other work.
+  await git(main, "checkout", "-qb", "b-other", first);
+  writeFileSync(join(main, "base"), "moved");
+  await git(main, "add", ".");
+  await git(main, "commit", "-qm", "base moved");
+  await git(main, "cherry-pick", second);
+  const other = await git(main, "rev-parse", "HEAD");
+  await git(main, "checkout", "-q", "main");
+  await git(main, "merge", "-q", "--squash", "b-other");
+  await git(main, "commit", "-qm", "squash");
+  const squash = await git(main, "rev-parse", "HEAD");
+  await git(main, "push", "-q", "origin", "HEAD:main", `${other}:refs/pull/10/head`);
+  await git(main, "remote", "set-head", "origin", "main");
+  const pullRequests = async (): Promise<PullRequest[]> => [
+    { number: 10, state: "MERGED", headRefName: "b-other", headRefOid: other, mergeCommit: { oid: squash } },
+  ];
+  const report = await scan({ ...ctx, pullRequests }, ["worktree"]);
+  expect(report.findings[0]).toMatchObject({ risk: "low", blockers: [] });
+  expect(report.findings[0]?.reason).toContain("PR #10");
+});
+
+test("local history that starts at a root commit is still proven by patch id", async () => {
+  const path = await worktree("lone");
+  const main = join(home, "lone-main");
+  await git(path, "checkout", "-q", "--orphan", "b-solo");
+  await git(path, "rm", "-rqf", ".");
+  writeFileSync(join(path, "lone"), "lone");
+  await git(path, "add", ".");
+  await git(path, "commit", "-qm", "lone");
+  const lone = await git(path, "rev-parse", "HEAD");
+  await git(main, "checkout", "-qb", "b-other");
+  await git(main, "cherry-pick", lone);
+  const other = await git(main, "rev-parse", "HEAD");
+  await git(main, "checkout", "-q", "main");
+  await git(main, "merge", "-q", "--squash", "b-other");
+  await git(main, "commit", "-qm", "squash");
+  const squash = await git(main, "rev-parse", "HEAD");
+  await git(main, "push", "-q", "origin", "HEAD:main", `${other}:refs/pull/11/head`);
+  await git(main, "remote", "set-head", "origin", "main");
+  const pullRequests = async (): Promise<PullRequest[]> => [
+    { number: 11, state: "MERGED", headRefName: "b-other", headRefOid: other, mergeCommit: { oid: squash } },
+  ];
+  const report = await scan({ ...ctx, pullRequests }, ["worktree"]);
+  expect(report.findings[0]?.reason).toContain("PR #11");
+  expect(report.findings[0]?.blockers).toEqual([]);
 });
 
 test("a checkout whose status cannot be read is blocked even when merged", async () => {

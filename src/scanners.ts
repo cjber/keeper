@@ -1281,7 +1281,7 @@ function tmpFinding(title: string, members: readonly TmpEntry[], blockers: strin
   };
 }
 
-/** Where agents keep scratch no claim names, judged entry by entry by `tmp`. */
+/** Where agents keep scratch, judged entry by entry by `tmp`. */
 function agentScratch(home: string): string {
   return join(home, ".cache/agent-scratch");
 }

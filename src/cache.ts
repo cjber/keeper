@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { readLedger } from "./ledger";
-import { type Context, findingId, scan, targetIds, withHolds } from "./scanners";
+import { type Context, findingId, inWorktreeRoot, scan, targetIds, withHolds } from "./scanners";
 import { type Paths, writeAtomically } from "./system";
 import { type Category, categories, type Finding, type Scan, schemaVersion } from "./types";
 
@@ -177,11 +177,10 @@ export async function cachedScan(
   const cached = only.filter(fresh);
   for (const category of cached) done?.(category, usable[category]?.findings.length, true);
   const scanned: Partial<Record<Category, Entry>> = {};
-  const at = new Date(context.now).toISOString();
   const report = await scan(
     context,
     only.filter((category) => !cached.includes(category)),
-    (category, findings, warned) => {
+    (category, findings, warned, at) => {
       // Load and memory are stored too, never to be reused, so planning their ids rescans only their category.
       if (findings)
         scanned[category] = {
@@ -212,7 +211,8 @@ export async function cachedScan(
 
 /**
  * The categories that hold these finding ids or paths, so planning by them rescans only those: the last stored scan
- * names them whatever its idle windows were, and a claimed path is an agent finding by definition, scanned or not.
+ * names them whatever its idle windows were, a claimed path is an agent finding by definition, scanned or not, and so is
+ * a checkout in a worktree root a worktree finding.
  * Undefined when any target is unknown, which leaves the caller to rescan everything.
  */
 export function categoriesOf(context: Context, targets: readonly string[]): Category[] | undefined {
@@ -224,10 +224,11 @@ export function categoriesOf(context: Context, targets: readonly string[]): Cate
       for (const finding of entry.findings) owner.set(finding.id, category);
     }
   }
-  const found = targets.map((target) =>
-    targetIds(target)
-      .map((id) => owner.get(id))
-      .find(Boolean),
+  const found = targets.map(
+    (target) =>
+      targetIds(target)
+        .map((id) => owner.get(id))
+        .find(Boolean) ?? (inWorktreeRoot(context.paths.worktrees, resolve(target)) ? "worktree" : undefined),
   );
   if (found.some((category) => !category)) return undefined;
   return [...new Set(found as Category[])];

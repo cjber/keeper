@@ -7,6 +7,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+- **`--cached` reuses a scan that just finished, however long it took.** Each category is now stamped when it
+  finishes rather than when the scan started, so a worktree scan that outlasts its 15 minute cache age on a loaded
+  machine is no longer stale the moment it is stored.
+- **Planning a worktree by path no longer scans the machine.** A checkout or leftover directly in a worktree root plans
+  through the worktree category even when the cache does not know it, and worktrees are found by reading git's own
+  worktree records instead of starting git once per checkout.
+- **`keeper auto` stays a light background job.** It runs two git and du children at a time instead of twelve, and the
+  check for commits cherry-picked into another PR runs `git cherry` only for PRs whose head this clone holds and whose
+  merge reached the default branch, comparing only the local commits.
+
 ## [0.10.0] - 2026-12-03
 
 - **Finished worktrees are reclaimed even with leftovers.** A worktree whose PR merged or closed used to wait forever

@@ -1,5 +1,14 @@
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
+import {
+  createReadStream,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { availableParallelism, loadavg } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -411,49 +420,75 @@ export function worktreeDirs(root: string): string[] {
     .flatMap((dir) => (isCheckout(dir) ? [dir] : entries(dir).filter(isCheckout)));
 }
 
-/** The main checkout of every repo keeper can see, whether listed directly or known through one of its worktrees. */
-export async function primaryCheckouts(context: Context): Promise<string[]> {
-  const expand = expandHome(context.paths.home);
-  const listed = context.config.repoRoots.flatMap((root) => worktreeDirs(expand(root)));
-  const owners = await Promise.all(
-    context.paths.worktrees.flatMap(worktreeDirs).map(async (path) => {
-      const common = await run([
-        "git",
-        "--no-optional-locks",
-        "-C",
-        path,
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
-      ]);
-      return common.stdout.endsWith("/.git") ? [common.stdout.slice(0, -"/.git".length)] : [];
-    }),
-  );
-  return [...new Set([...listed, ...owners.flat()])];
+/**
+ * The path a git link file names, resolved against the file's own directory, since git may write it relative. These
+ * files are part of git's documented repository layout (gitrepository-layout), so reading them gives the answer
+ * `git rev-parse` and `git worktree list` would, without starting git once per checkout on a loaded machine.
+ */
+function linkedPath(file: string, prefix = ""): string | undefined {
+  try {
+    const text = readFileSync(file, "utf8").trim();
+    return text.startsWith(prefix) ? resolve(dirname(file), text.slice(prefix.length)) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
- * Every linked checkout git names for a repo, its main checkout left out. Agents put worktrees inside the repo, such as
- * <repo>/.claude/worktrees, where walking the worktree roots never reaches them, so git is the only complete list.
+ * A checkout's common git dir, as `git rev-parse --git-common-dir` finds it: a `.git` directory is its own, and a linked
+ * worktree's `.git` file names an admin dir whose `commondir` names the shared one. A submodule's admin dir has no
+ * `commondir`, so it is its own common dir.
  */
-async function gitWorktrees(repo: string): Promise<{ paths: string[]; error?: string }> {
-  const listed = await run(["git", "--no-optional-locks", "-C", repo, "worktree", "list", "--porcelain", "-z"]);
-  if (listed.code !== 0)
-    return { paths: [], error: listed.stderr.split("\n")[0] || `git worktree list exited ${listed.code}` };
-  return {
-    paths: listed.stdout
-      .split("\0")
-      .filter((line) => line.startsWith("worktree "))
-      .map((line) => line.slice("worktree ".length))
-      .slice(1),
-  };
+function commonGitDir(dir: string): string | undefined {
+  const dotGit = join(dir, ".git");
+  const admin = isDirectory(dotGit) ? dotGit : linkedPath(dotGit, "gitdir: ");
+  const common = admin && existsSync(join(admin, "commondir")) ? linkedPath(join(admin, "commondir")) : admin;
+  try {
+    return common && realpathSync(common);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The main checkout of the repo a checkout belongs to: the one whose `.git` is the common dir. */
+function mainCheckout(dir: string): string | undefined {
+  const common = commonGitDir(dir);
+  return common && basename(common) === ".git" ? dirname(common) : undefined;
+}
+
+/** The main checkout of every repo keeper can see, whether listed directly or known through one of its worktrees. */
+export function primaryCheckouts(context: Context): string[] {
+  const expand = expandHome(context.paths.home);
+  const listed = context.config.repoRoots.flatMap((root) => worktreeDirs(expand(root)));
+  const owners = found(context.paths.worktrees.flatMap(worktreeDirs).map(mainCheckout));
+  return [...new Set([...listed, ...owners])];
+}
+
+/**
+ * Every linked checkout a repo's git records, its main checkout left out, read from `worktrees/<id>/gitdir` in its
+ * common dir as `git worktree list` does. Agents put worktrees inside the repo, such as <repo>/.claude/worktrees, where
+ * walking the worktree roots never reaches them, so git's records are the only complete list.
+ */
+function gitWorktrees(repo: string): { paths: string[]; error?: string } {
+  const common = commonGitDir(repo);
+  if (!common) return { paths: [], error: "its git dir could not be read" };
+  const admin = join(common, "worktrees");
+  try {
+    return {
+      paths: found(readdirSync(admin).map((id) => linkedPath(join(admin, id, "gitdir")))).map((gitFile) =>
+        basename(gitFile) === ".git" ? dirname(gitFile) : gitFile,
+      ),
+    };
+  } catch (error) {
+    return absent(error) ? { paths: [] } : { paths: [], error: (error as Error).message };
+  }
 }
 
 /** The worktrees keeper can see: the worktree roots, plus every checkout the git of a known repo names. */
-async function knownWorktrees(context: Context): Promise<string[]> {
+function knownWorktrees(context: Context): string[] {
   const roots = context.paths.worktrees.flatMap(worktreeDirs);
-  const repos = await primaryCheckouts(context);
-  const listed = await Promise.all(repos.map(gitWorktrees));
+  const repos = primaryCheckouts(context);
+  const listed = repos.map(gitWorktrees);
   const failed = repos.flatMap((repo, at) => {
     const error = listed[at]?.error;
     return error ? [`${repo} (${error})`] : [];
@@ -627,29 +662,37 @@ async function findMerged(
     git("rev-list", "--merges", "--max-count=1", "HEAD", "--not", "--remotes"),
   ]);
   if (own.code !== 0) return undefined;
-  const ownShas = new Set(own.stdout.split("\n").filter(Boolean));
+  const owned = own.stdout.split("\n").filter(Boolean);
   // git cherry skips merge commits, so a merge's own resolution has no patch id to find in a PR.
   const byPatch = merges.code === 0 && !merges.stdout;
+  // A repo can have a thousand merged PRs, so the cheap ancestry checks run for all of them before any git cherry, which
+  // diffs every commit on both sides. A head this clone never fetched fails the ancestry check with an error rather than
+  // a no, and proves nothing either way, so it gets no cherry; neither does a merge that never reached the default branch.
+  const patchCandidates: PullRequest[] = [];
   for (const pr of landed) {
-    // A head this clone never fetched proves nothing, and neither does a merge that never reached the default branch.
-    const holds =
-      (await git("merge-base", "--is-ancestor", "HEAD", pr.headRefOid)).code === 0 ||
-      (byPatch && (await holdsByPatch(pr, git, ownShas)));
-    if (holds && (await git("merge-base", "--is-ancestor", pr.mergeCommit?.oid ?? "", mainline)).code === 0) return pr;
+    const ancestor = (await git("merge-base", "--is-ancestor", "HEAD", pr.headRefOid)).code;
+    if (ancestor !== 0 && (ancestor !== 1 || !byPatch)) continue;
+    if ((await git("merge-base", "--is-ancestor", pr.mergeCommit?.oid ?? "", mainline)).code !== 0) continue;
+    if (ancestor === 0) return pr;
+    patchCandidates.push(pr);
   }
+  for (const pr of patchCandidates) if (await holdsByPatch(pr, git, owned)) return pr;
   return undefined;
 }
 
-/** git cherry marks a commit "-" when the head holds one with the same patch id, and "+" when it does not. */
+/**
+ * git cherry marks a commit "-" when the head holds one with the same patch id, and "+" when it does not. The limit is
+ * the commit the local work starts from, so only the local commits are compared, not the default branch beneath them.
+ * The local commits hold no merge here, so they form one line and the oldest one's parent is on a remote.
+ */
 async function holdsByPatch(
   pr: PullRequest,
   git: (...args: string[]) => Promise<{ code: number; stdout: string }>,
-  ownShas: ReadonlySet<string>,
+  owned: readonly string[],
 ): Promise<boolean> {
-  const cherry = await git("cherry", pr.headRefOid, "HEAD");
-  return (
-    cherry.code === 0 && !cherry.stdout.split("\n").some((line) => line.startsWith("+ ") && ownShas.has(line.slice(2)))
-  );
+  const cherry = await git("cherry", pr.headRefOid, "HEAD", `${owned.at(-1)}^`);
+  const marked = cherry.stdout.split("\n").filter(Boolean);
+  return cherry.code === 0 && marked.length === owned.length && marked.every((line) => line.startsWith("- "));
 }
 
 /** Every file changed since HEAD forked from the merge commit's history is identical in the merge commit. */
@@ -850,7 +893,7 @@ function headAge(gitDir: string, now: number): number {
 
 async function scanWorktrees(context: Context): Promise<Finding[]> {
   const worktreeId = (path: string) => findingId("worktree", path, "").id;
-  const dirs = (await knownWorktrees(context)).filter((path) => selected(context, worktreeId(path)));
+  const dirs = knownWorktrees(context).filter((path) => selected(context, worktreeId(path)));
   const leftovers = context.paths.worktrees.flatMap(leftoverDirs).filter((path) => selected(context, worktreeId(path)));
   const fetch =
     context.pullRequests ??
@@ -898,6 +941,16 @@ async function scanWorktrees(context: Context): Promise<Finding[]> {
     ...checkouts.map((finding) => ({ ...finding, bytes: bytes.get(finding.paths[0] as string) ?? 0 })),
     ...found(await Promise.all(leftovers.map((dir) => unlessGone(dir, () => inspectLeftover(dir, context))))),
   ];
+}
+
+/**
+ * Whether a path is a checkout or leftover directly in a worktree root, which the worktree category owns, so planning it
+ * needs no scan to learn its category.
+ */
+export function inWorktreeRoot(roots: readonly string[], path: string): boolean {
+  return roots.some(
+    (root) => path.startsWith(`${root}/`) && [...worktreeDirs(root), ...leftoverDirs(root)].includes(path),
+  );
 }
 
 /** A directory that is not a checkout and not a `.git` stub, usually what a manual removal left behind. */
@@ -1420,10 +1473,7 @@ async function hasRecentFile(path: string, days: number): Promise<boolean> {
 async function scanBuild(context: Context): Promise<Finding[]> {
   const expand = expandHome(context.paths.home);
   const repos = [
-    ...new Set([
-      ...(await knownWorktrees(context)),
-      ...context.config.repoRoots.flatMap((root) => worktreeDirs(expand(root))),
-    ]),
+    ...new Set([...knownWorktrees(context), ...context.config.repoRoots.flatMap((root) => worktreeDirs(expand(root)))]),
   ];
   const candidates = repos.flatMap((repo) => {
     const top = entries(repo).filter((path) => buildDirs.test(path));
@@ -2912,14 +2962,18 @@ export function withHolds(context: Context, findings: readonly Finding[]): Findi
 
 /**
  * Scans each category, reporting its findings, before holds, as it finishes, or undefined when it failed. `warned` says
- * the category finished but is incomplete, so it must not stand in for a later scan.
+ * the category finished but is incomplete, so it must not stand in for a later scan. `at` is when it finished.
  */
 export async function scan(
   context: Context,
   only: readonly Category[] = categories,
-  done?: (category: Category, findings: Finding[] | undefined, warned: boolean) => void,
+  done?: (category: Category, findings: Finding[] | undefined, warned: boolean, at: string) => void,
 ): Promise<Scan> {
   const warnings: string[] = [];
+  // Each category is stamped when it finishes, on the context's clock: a worktree scan on a loaded machine can outlast
+  // its own cache age, and stamping it with the start would leave it stale the moment it was stored.
+  const started = performance.now();
+  const finished: Partial<Record<Category, string>> = {};
   const results = await Promise.all(
     only.map((category) => {
       let warned = false;
@@ -2927,24 +2981,28 @@ export async function scan(
         warned = true;
         warnings.push(`${category}: ${message}`);
       };
+      const stamp = () => {
+        const at = new Date(context.now + performance.now() - started).toISOString();
+        finished[category] = at;
+        return at;
+      };
       return scanners[category]({ ...context, warn }).then(
         (findings) => {
-          done?.(category, findings, warned);
+          done?.(category, findings, warned, stamp());
           return findings;
         },
         (error) => {
           warnings.push(`${category}: ${error}`);
-          done?.(category, undefined, true);
+          done?.(category, undefined, true, stamp());
           return [] as Finding[];
         },
       );
     }),
   );
-  const at = new Date(context.now).toISOString();
   return {
     schemaVersion,
-    scannedAt: at,
-    categoryScannedAt: Object.fromEntries(only.map((category) => [category, at])),
+    scannedAt: new Date(context.now).toISOString(),
+    categoryScannedAt: finished,
     findings: withHolds(context, results.flat()).sort((a, b) => b.bytes - a.bytes),
     warnings,
   };

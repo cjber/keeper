@@ -107,6 +107,8 @@ export interface Paths {
   oldTrash: string;
   /** The temp dir the `tmp` category scans: $TMPDIR, else /tmp. */
   tmp: string;
+  /** Where Claude Code may keep its `claude-<uid>` temp dir, beyond `tmp`: see `claudeTmpDirs`. */
+  claudeTmp: string[];
   config: string;
   units: string;
   /** The kernel's mount table, read before each deletion so it never deletes a filesystem mounted inside a path. */
@@ -122,10 +124,27 @@ export function defaultPaths(home = homedir(), env: Record<string, string | unde
     archive: join(env.XDG_CACHE_HOME ?? join(home, ".cache"), "keeper/archive"),
     oldTrash: join(home, ".local/share/keeper/trash"),
     tmp: resolve(env.TMPDIR || "/tmp"),
+    claudeTmp: claudeTmpDirs(home, env),
     config: join(env.XDG_CONFIG_HOME ?? join(home, ".config"), "keeper/config.toml"),
     units: join(env.XDG_CONFIG_HOME ?? join(home, ".config"), "systemd/user"),
     mountinfo: "/proc/self/mountinfo",
   };
+}
+
+/**
+ * CLAUDE_CODE_TMPDIR from the environment and from Claude Code's user settings, which set it for every session while the
+ * keeper timer runs without it. Unset, Claude Code uses the temp dir, which `tmp` covers already.
+ */
+function claudeTmpDirs(home: string, env: Record<string, string | undefined>): string[] {
+  let configured: unknown;
+  try {
+    const settings = join(env.CLAUDE_CONFIG_DIR || join(home, ".claude"), "settings.json");
+    configured = JSON.parse(readFileSync(settings, "utf8"))?.env?.CLAUDE_CODE_TMPDIR;
+  } catch {}
+  const dirs = [env.CLAUDE_CODE_TMPDIR, configured].filter(
+    (dir): dir is string => typeof dir === "string" && dir !== "",
+  );
+  return [...new Set(dirs.map((dir) => resolve(dir)))];
 }
 
 export function expandHome(home: string): (path: string) => string {

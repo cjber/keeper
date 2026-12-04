@@ -26,6 +26,7 @@ import {
   lowestPriority,
   scan,
   targetIds,
+  tempRoots,
 } from "./scanners";
 import {
   defaultPaths,
@@ -495,10 +496,12 @@ async function remove(finding: Finding, ctx: Context, trail: Trail): Promise<voi
     trail.archive = undefined;
     throw error;
   }
-  // Scratch is the one place an agent can plant a symlink in an ancestor, so the real location is resolved once more and that is what gets deleted.
-  const scratch = scratchRoots(ctx.paths.home, ctx.config.agentRoots);
+  // Scratch and temp dirs are where an agent can plant a symlink in an ancestor, so the real location is resolved once
+  // more and that is what gets deleted.
+  const scopes = [...scratchRoots(ctx.paths.home, ctx.config.agentRoots), ...tempRoots(ctx.paths)];
   for (const path of finding.paths) {
-    const location = finding.category === "agent" ? scopedLocation(path, scratch) : path;
+    const scoped = finding.category === "agent" || finding.category === "tmp";
+    const location = scoped ? scopedLocation(path, scopes) : path;
     if (!location)
       throw new Error(`${path} resolves outside its scratch root through a symlink, so it was not deleted`);
     await removeTree(ctx.paths, location);

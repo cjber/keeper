@@ -1112,7 +1112,10 @@ async function scanAgent(context: Context): Promise<Finding[]> {
   const cached = entries(join(context.paths.home, ".cache")).filter((path) =>
     patterns.some((pattern) => pattern.test(path.slice(path.lastIndexOf("/") + 1))),
   );
-  const claimed = readLedger(context.paths).claims.map((claim) => claim.path);
+  const temp = tempRoots(context.paths);
+  const claimed = readLedger(context.paths)
+    .claims.map((claim) => claim.path)
+    .filter((path) => !temp.includes(path));
   const roots = [...new Set([...context.config.agentRoots.map(expand), ...claimed, ...cached])].filter(
     (path) => selected(context, findingId("agent", path, "").id) && present(path),
   );
@@ -1198,7 +1201,7 @@ function quotedPaths(stderr: string): string[] {
 }
 
 /**
- * Size, newest mtime and inode count of every entry `depth` levels below `root`, from two `du` walks rather than a stat
+ * Size, newest mtime and inode count of every entry up to `depth` levels below `root`, from two `du` walks rather than a stat
  * per file: a temp dir can hold a million inodes. Lines end in NUL, so no file name can split one.
  */
 async function tmpUsage(root: string, depth: number): Promise<{ entries: TmpEntry[]; unreadable: string[] }> {
@@ -1211,8 +1214,8 @@ async function tmpUsage(root: string, depth: number): Promise<{ entries: TmpEntr
     const parts = line.split("\t");
     return [...parts.slice(0, n - 1), parts.slice(n - 1).join("\t")];
   };
-  const atDepth = (path: string) =>
-    path.startsWith(`${root}/`) && path.slice(root.length + 1).split("/").length === depth;
+  const within = (path: string) =>
+    path.startsWith(`${root}/`) && path.slice(root.length + 1).split("/").length <= depth;
   const inodes = new Map(
     counted.stdout.split("\0").map((line) => {
       const [count, path] = fields(line, 2);
@@ -1221,7 +1224,7 @@ async function tmpUsage(root: string, depth: number): Promise<{ entries: TmpEntr
   );
   const entries = sized.stdout.split("\0").flatMap((line) => {
     const [bytes, mtime, path = ""] = fields(line, 3);
-    return atDepth(path) ? [{ path, bytes: Number(bytes), inodes: inodes.get(path) ?? 1, mtime: Number(mtime) }] : [];
+    return within(path) ? [{ path, bytes: Number(bytes), inodes: inodes.get(path) ?? 1, mtime: Number(mtime) }] : [];
   });
   return { entries, unreadable: quotedPaths(`${sized.stderr}\n${counted.stderr}`) };
 }
@@ -1311,79 +1314,182 @@ export function tmpPatterns(names: readonly string[]): Map<string, string[]> {
   return groups;
 }
 
-function tmpFinding(title: string, members: readonly TmpEntry[], blockers: string[]): Finding {
+function tmpFinding(title: string, members: readonly TmpEntry[], blockers: string[], risk: Risk): Finding {
   const state = members.map((entry) => `${entry.path}\0${entry.bytes}\0${entry.mtime}`).join("\0");
   const inodes = members.reduce((sum, entry) => sum + entry.inodes, 0);
+  const one = members.length === 1;
+  const what = risk === "medium" ? "Agent scratch you own" : one ? "Temp entry you own" : "Temp entries you own";
   return {
-    // A pattern splits into a ready row and a waiting row under the same title, so the id tells them apart.
-    ...findingId("tmp", `${title}\0${blockers.length ? "waiting" : "ready"}`, state),
+    // A single entry is named by its path, so `keeper plan PATH` finds it. A pattern splits into a ready row and a
+    // waiting row under the same title, so its id tells them apart.
+    ...findingId(
+      "tmp",
+      one ? (members[0] as TmpEntry).path : `${title}\0${blockers.length ? "waiting" : "ready"}`,
+      state,
+    ),
     category: "tmp",
-    risk: "low",
+    risk,
     action: "delete",
-    title: members.length > 1 ? `${title} (${count(members.length, "entry", "entries")})` : title,
+    title: one ? title : `${title} (${count(members.length, "entry", "entries")})`,
     paths: members.map((entry) => entry.path),
     packages: [],
     bytes: members.reduce((sum, entry) => sum + entry.bytes, 0),
     inodes,
-    reason: `${members.length > 1 ? "Temp entries you own, grouped by name" : "Temp entry you own"}, ${count(inodes, "inode")}`,
+    reason: `${what}${one ? "" : ", grouped by name"}, ${count(inodes, "inode")}`,
     blockers,
   };
 }
 
+/** Where agents keep scratch, judged entry by entry by `tmp`. */
+function agentScratch(home: string): string {
+  return join(home, ".cache/agent-scratch");
+}
+
+/** A directory with its symlinks followed, so its entries match the paths /proc reports for running processes. */
+function realDir(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
 /**
- * Stale entries you own in the temp dir. On a tmpfs with a quota the inode count is often what runs out, which is why a
- * finding carries it. Claude Code keeps one temp dir per session inside `claude-<uid>`, so those are judged per session.
+ * The directories `tmp` judges entry by entry: the temp dir, Claude Code's temp dirs and agent scratch, each as written
+ * and with its symlinks followed. A claim on one of them covers its entries, which `tmp` judges each on its own, because
+ * the directory as a whole is never idle while any session works in it.
+ */
+export function tempRoots(paths: Paths): string[] {
+  const uid = process.getuid?.() ?? -1;
+  const tops = [paths.tmp, ...paths.claudeTmp];
+  const roots = [...tops, ...tops.map((dir) => join(dir, `claude-${uid}`)), agentScratch(paths.home)];
+  return [...new Set([...roots, ...roots.map(realDir)])];
+}
+
+/**
+ * Why deleting a scratch entry would lose work: it is, or directly holds, a git checkout with uncommitted files or
+ * commits on no remote. A clone an agent made in scratch is the only copy of anything it did not push.
+ */
+async function unsavedWork(path: string): Promise<string | undefined> {
+  const checkouts = isDirectory(path) ? [path, ...entries(path).filter(isDirectory)].filter(isCheckout) : [];
+  for (const dir of checkouts) {
+    const git = (...args: string[]) => run(["git", "--no-optional-locks", "-C", dir, ...args]);
+    const [status, ahead] = await Promise.all([
+      git("status", "--porcelain"),
+      git("rev-list", "--count", "HEAD", "--not", "--remotes"),
+    ]);
+    if (status.code !== 0 || ahead.code !== 0)
+      return "holds a git checkout whose work could not be checked. Look at it yourself";
+    if (status.stdout || ahead.stdout !== "0")
+      return "holds a git checkout with uncommitted files or commits on no remote, push or delete them";
+  }
+  return undefined;
+}
+
+/**
+ * Stale entries you own in the temp dir, in Claude Code's temp dirs and in agent scratch. On a tmpfs with a quota the
+ * inode count is often what runs out, which is why a finding carries it. Claude Code keeps `claude-<uid>` under
+ * CLAUDE_CODE_TMPDIR, which defaults to the temp dir, with one temp dir per session inside it, so those are judged per
+ * session. Agent scratch waits for the `--stale-days` window rather than a day, since a session may return to a clone.
  */
 async function scanTmp(context: Context): Promise<Finding[]> {
-  const root = context.paths.tmp;
   const uid = process.getuid?.() ?? -1;
-  const claude = join(root, `claude-${uid}`);
   const home = context.paths.home;
-  if (root === "/" || root === home || home.startsWith(`${root}/`) || isCheckout(root))
-    throw new Error(`${root} holds home or a repository, so it is not scanned as the temp dir. Point TMPDIR at one`);
-  const [top, sessions, foreign, unwritable] = await Promise.all([
-    tmpUsage(root, 1),
-    isDirectory(claude) ? tmpUsage(claude, 2) : { entries: [], unreadable: [] },
-    tmpForeign(root, uid),
-    unwritableDirs([root]),
+  // Every root is scanned by its real path, because /proc reports the live files and cwds checked against it that way.
+  // A temp dir's entries are offered once idle a day, so it never holds home or the directories of lasting data in it.
+  const realHome = realDir(home);
+  const lasting = [realHome, ...[".cache", ".config", ".local"].map((dir) => join(realHome, dir))];
+  const unsafe = (dir: string) =>
+    dir === "/" || lasting.some((path) => path === dir || path.startsWith(`${dir}/`)) || isCheckout(dir);
+  const refusal = "holds home or a repository, or is home's .cache, .config or .local, so it is not scanned as";
+  const tmp = realDir(context.paths.tmp);
+  if (unsafe(tmp)) throw new Error(`${context.paths.tmp} ${refusal} the temp dir. Point TMPDIR at one`);
+  const tops = [
+    ...new Set([
+      tmp,
+      ...context.paths.claudeTmp.map(realDir).filter((dir) => {
+        if (!unsafe(dir)) return isDirectory(dir);
+        context.warn?.(`${dir} ${refusal} Claude Code's temp dir`);
+        return false;
+      }),
+    ]),
+  ];
+  const claudes = tops.map((dir) => join(dir, `claude-${uid}`)).filter(isDirectory);
+  const scratch = realDir(agentScratch(home));
+  const scratches = isDirectory(scratch) && !unsafe(scratch) ? [scratch] : [];
+  const flat = [...new Set([...tops, ...scratches])];
+  const outer = flat.filter((dir) => !flat.some((other) => dir.startsWith(`${other}/`)));
+  const [flatWalks, claudeWalks, foreign, unwritable] = await Promise.all([
+    Promise.all(flat.map((dir) => tmpUsage(dir, 1))),
+    Promise.all(claudes.map((dir) => tmpUsage(dir, 2))),
+    Promise.all(outer.map((dir) => tmpForeign(dir, uid))).then((lists) => lists.flat()),
+    unwritableDirs(outer),
   ]);
+  // Claude Code names a project's directory after its absolute working directory with each separator turned into `-`,
+  // so the name starts with one, and gives it a directory per session. Anything else in `claude-<uid>` is a temp entry
+  // a session's tools made there.
+  const project = (dir: string) => claudes.includes(dirname(dir)) && basename(dir).startsWith("-");
+  const session = (path: string) => project(dirname(path));
+  const claudeEntries = claudeWalks
+    .flatMap((walk) => walk.entries)
+    .filter((entry) => session(entry.path) || (claudes.includes(dirname(entry.path)) && !project(entry.path)));
+  const isScratch = (entry: TmpEntry) => scratches.includes(dirname(entry.path));
   const ledger = readLedger(context.paths);
+  const roots = [...tempRoots(context.paths), ...flat, ...claudes];
   const holds = liveHolds(context.paths, context.now).map((hold) => hold.path);
   const kept = [
-    ...ledger.claims.map((claim) => claim.path),
+    ...ledger.claims.map((claim) => claim.path).filter((path) => !roots.includes(path)),
     ...holds,
+    ...context.config.agentRoots.map(expandHome(home)),
     context.paths.state,
     context.paths.oldTrash,
     ...context.paths.worktrees,
     ...context.paths.aurClones,
-  ];
+  ].flatMap((path) => [path, realDir(path)]);
   const others = new Set(foreign);
   const ours = (path: string) => {
-    for (let at = path; at.startsWith(`${root}/`); at = dirname(at)) if (others.has(at)) return false;
+    for (let at = path; outer.some((dir) => at.startsWith(`${dir}/`)); at = dirname(at))
+      if (others.has(at)) return false;
     return true;
   };
-  const entries = [...top.entries.filter((entry) => entry.path !== claude), ...sessions.entries]
+  const entries = [...flatWalks.flatMap((walk) => walk.entries), ...claudeEntries]
     .filter(
       (entry) =>
         ours(entry.path) &&
-        !(dirname(entry.path) === root && tmpDisplay.test(basename(entry.path))) &&
+        // A root, or a directory holding one, is never taken whole: the entries inside it are judged on their own.
+        !roots.some((root) => root === entry.path || root.startsWith(`${entry.path}/`)) &&
+        !(tops.includes(dirname(entry.path)) && tmpDisplay.test(basename(entry.path))) &&
         !kept.some((path) => overlaps(path, entry.path)),
     )
     .sort((a, b) => (a.path < b.path ? -1 : 1));
   // Keyed by entry, so a million open files cost one pass rather than one per entry.
-  const keyOf = (path: string) => {
-    const parts = path.slice(root.length + 1).split("/");
-    return join(root, ...parts.slice(0, parts[0] === `claude-${uid}` ? 3 : 1));
-  };
-  const under = (paths: Iterable<string>) =>
-    new Set([...paths].filter((path) => path.startsWith(`${root}/`)).map(keyOf));
+  // A path counts against its entry under every root it sits in, since one root can lie inside another.
+  const bases = [...new Set([...claudes, ...flat])];
+  const keysOf = (path: string) =>
+    bases.flatMap((base) => {
+      if (!path.startsWith(`${base}/`)) return [];
+      const [first = "", second] = path.slice(base.length + 1).split("/");
+      return [join(base, first, ...(second && project(join(base, first)) ? [second] : []))];
+    });
+  const under = (paths: Iterable<string>) => new Set([...paths].flatMap(keysOf));
   const references = tmpReferences();
   const busy = under(context.live);
   const listening = under(references.sockets);
-  const mixed = under([...foreign, ...unwritable, ...top.unreadable, ...sessions.unreadable]);
+  const mixed = under([
+    ...foreign,
+    ...unwritable,
+    ...[...flatWalks, ...claudeWalks].flatMap((walk) => walk.unreadable),
+  ]);
   const age = (entry: TmpEntry) => (context.now - entry.mtime * 1000) / 86_400_000;
-  const window = Math.min(context.staleDays, tmpStaleDays);
-  const recent = `touched less than ${count(window, "day")} ago, offered once idle that long`;
+  const windowOf = (entry: TmpEntry) =>
+    isScratch(entry) ? context.staleDays : Math.min(context.staleDays, tmpStaleDays);
+  const unsaved = new Map(
+    await Promise.all(
+      entries
+        .filter((entry) => isScratch(entry) && age(entry) >= windowOf(entry))
+        .map(async (entry) => [entry.path, await unsavedWork(entry.path)] as const),
+    ),
+  );
   const blockersOf = (entry: TmpEntry, grouped: boolean) => [
     ...(busy.has(entry.path) ? [inUse] : []),
     ...(listening.has(entry.path) ? [tmpSocket] : []),
@@ -1391,20 +1497,35 @@ async function scanTmp(context: Context): Promise<Finding[]> {
     ...(mixed.has(entry.path)
       ? ["holds files another user owns, or a directory keeper cannot write or read, so it cannot delete it whole"]
       : []),
-    ...(references.sessions.has(basename(entry.path)) && entry.path.startsWith(`${claude}/`)
+    ...[unsaved.get(entry.path) ?? []].flat(),
+    ...(session(entry.path) && references.sessions.has(basename(entry.path))
       ? ["its Claude Code session is still running, offered once it exits"]
       : []),
-    ...(age(entry) < window ? [grouped ? recent : touchedAgo(age(entry), window)] : []),
+    ...(age(entry) < windowOf(entry)
+      ? [
+          grouped
+            ? `touched less than ${count(windowOf(entry), "day")} ago, offered once idle that long`
+            : touchedAgo(age(entry), windowOf(entry)),
+        ]
+      : []),
   ];
+  // Scratch may hold a clone an agent comes back to, so it is never taken unattended, whatever claim covers its root.
+  const riskOf = (entry: TmpEntry): Risk => (isScratch(entry) ? "medium" : "low");
   const small = entries.filter((entry) => entry.bytes < tmpOwnRowBytes);
-  const loose = small.filter((entry) => !entry.path.startsWith(`${claude}/`));
-  const byName = new Map(loose.map((entry) => [basename(entry.path), entry]));
-  const groups = [...tmpPatterns(loose.map((entry) => basename(entry.path)))].map(([pattern, names]) => ({
-    title: join(root, pattern),
-    members: names.map((name) => byName.get(name) as TmpEntry),
-  }));
-  const claudeSessions = small.filter((entry) => entry.path.startsWith(`${claude}/`));
-  if (claudeSessions.length) groups.push({ title: join(claude, "*/*"), members: claudeSessions });
+  const loose = small.filter((entry) => !session(entry.path));
+  const groups = [...new Set(loose.map((entry) => dirname(entry.path)))].flatMap((parent) => {
+    const byName = new Map(
+      loose.filter((entry) => dirname(entry.path) === parent).map((entry) => [basename(entry.path), entry]),
+    );
+    return [...tmpPatterns([...byName.keys()])].map(([pattern, names]) => ({
+      title: join(parent, pattern),
+      members: names.map((name) => byName.get(name) as TmpEntry),
+    }));
+  });
+  for (const claude of claudes) {
+    const members = small.filter((entry) => session(entry.path) && entry.path.startsWith(`${claude}/`));
+    if (members.length) groups.push({ title: join(claude, "*/*"), members });
+  }
   // Each group is one row of members ready now and one blocked row that says how many wait and why.
   const grouped = groups.flatMap(({ title, members }) => {
     const ready: TmpEntry[] = [];
@@ -1415,8 +1536,10 @@ async function scanTmp(context: Context): Promise<Finding[]> {
       (blockers.length ? waiting : ready).push(entry);
       for (const why of blockers) tally.set(why, (tally.get(why) ?? 0) + 1);
     }
-    const row = (list: TmpEntry[], blockers: string[]) =>
-      list.length ? [tmpFinding(list.length > 1 ? title : (list[0] as TmpEntry).path, list, blockers)] : [];
+    const row = (list: TmpEntry[], blockers: string[]) => {
+      const first = list[0];
+      return first ? [tmpFinding(list.length > 1 ? title : first.path, list, blockers, riskOf(first))] : [];
+    };
     return [
       ...row(ready, []),
       ...row(
@@ -1428,7 +1551,7 @@ async function scanTmp(context: Context): Promise<Finding[]> {
   return [
     ...entries
       .filter((entry) => entry.bytes >= tmpOwnRowBytes)
-      .map((entry) => tmpFinding(entry.path, [entry], blockersOf(entry, false))),
+      .map((entry) => tmpFinding(entry.path, [entry], blockersOf(entry, false), riskOf(entry))),
     ...grouped,
   ];
 }

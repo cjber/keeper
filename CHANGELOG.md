@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-04
+
 - **`scan` finds Claude Code temp dirs and unclaimed agent scratch.** The `tmp` category now covers `CLAUDE_CODE_TMPDIR`
   (from the environment or Claude Code's user settings), judges every entry inside `claude-<uid>` rather than only
   session dirs, and lists `~/.cache/agent-scratch` entries one by one at medium risk, so the unattended timer never takes

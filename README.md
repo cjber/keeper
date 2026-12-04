@@ -100,12 +100,16 @@ suffix, such as a test suite's `mkdtemp` leftovers, are one finding, named by th
 
 ## Temp files
 
-`tmp` looks only at entries you own, directly in `$TMPDIR` (or `/tmp`), and in `claude-<uid>`, where Claude Code
-keeps one directory per session. An entry is offered once nothing inside it has changed for a day, and never while a
+`tmp` looks only at entries you own, directly in `$TMPDIR` (or `/tmp`), in `CLAUDE_CODE_TMPDIR` (from the environment
+or Claude Code's user settings), in their `claude-<uid>`, where Claude Code keeps one directory per session under each
+project and its tools leave other temp entries, and in `~/.cache/agent-scratch`. An entry is offered once nothing inside
+it has changed for a day (for agent scratch, for `--stale-days`), and never while a
 process has a file or its working directory there, a process listens on a socket there, or, for a Claude Code session,
 a process of that session is still running, or a lock file names a process that is still alive. X and session files
 (`.X<n>-lock`, `.X11-unix`, `.ICE-unix`, `.font-unix`, `.XIM-unix`, `.Test-unix`) are never offered. Entries over 100M are listed one by one; the rest are grouped by name, with
-a blocked row per group that counts what is waiting and why. Holds, claims and keeper's own state are never included.
+a blocked row per group that counts what is waiting and why. Holds, claims and keeper's own state are never included, except that a claim on one of these directories as a whole
+covers its entries one by one. Agent scratch no claim covers is medium risk, so it is planned only by id or path, or with
+`--max-risk medium`. A single entry is named by its path, so `keeper plan PATH` takes it.
 
 ## What it finds
 
@@ -118,7 +122,7 @@ a blocked row per group that counts what is waiting and why. Holds, claims and k
 | `agent` | Output in configured roots, and paths agents claimed as scratch | low |
 | `build` | Git-ignored `target`, `node_modules`, `.next`, `.turbo` and `.venv` with no file written for 3 days | low |
 | `transcripts` | Claude Code and Codex transcripts over 14 days old | low |
-| `tmp` | Your entries in `$TMPDIR` or `/tmp` untouched for a day, with nothing open or listening in them | low |
+| `tmp` | Your entries in `$TMPDIR` or `/tmp` and Claude Code's temp dir untouched for a day, and in agent scratch untouched for `--stale-days`, with nothing open or listening in them | low, unclaimed agent scratch medium |
 | `package-cache` | Unreferenced uv and pnpm entries, and npm and bun caches over 2G | low |
 | `docker` | Dangling images and build cache unused for 7 days; unused volumes are reported only | low, volumes report only |
 | `logs` | Configured logs over 50M, cut to their last 5M | low |

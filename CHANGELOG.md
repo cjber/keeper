@@ -7,6 +7,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+- **`tmp` finds Claude Code's temp dir and agent scratch.** It now also scans `CLAUDE_CODE_TMPDIR`, read from the
+  environment or Claude Code's user settings so the timer sees it too, and its `claude-<uid>` directory: session
+  directories one by one as before, and the other entries a session's tools leave there, such as ImageMagick temp. Each
+  entry of `~/.cache/agent-scratch` is offered once idle for `--stale-days`, at medium risk unless a claim covers it. A
+  claim on one of these directories as a whole now covers its entries one by one rather than making one finding that is
+  never idle, and `keeper plan PATH` takes a single temp entry by its path.
+
 ## [0.10.0] - 2026-12-03
 
 - **Finished worktrees are reclaimed even with leftovers.** A worktree whose PR merged or closed used to wait forever

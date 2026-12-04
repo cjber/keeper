@@ -688,6 +688,72 @@ test("display and session files are never offered, and a lock whose PID is alive
   expect(findings.filter(eligible).flatMap((finding) => finding.paths)).toEqual([dead]);
 });
 
+/** Creates `path` as a directory holding one file, both aged past every window. */
+function staleDir(path: string) {
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, "f"), "x");
+  age(join(path, "f"));
+  age(path);
+}
+
+test("Claude Code's temp dir under CLAUDE_CODE_TMPDIR is scanned: loose entries whole, sessions one by one", async () => {
+  const claude = join(home, "claude-tmp", `claude-${process.getuid?.() ?? -1}`);
+  ctx.paths.claudeTmp = [join(home, "claude-tmp")];
+  const magick = join(claude, "magick-AbC123xy");
+  const loose = join(claude, "body.md");
+  const ended = join(claude, "-home-me-repo", "0041fe6b-a6c5-41a7-93e6-192e1d4b5eae");
+  const working = join(claude, "-home-me-repo", "036d2f07-3307-4ab9-9ed6-f424cfea2fce");
+  for (const dir of [magick, ended, working]) staleDir(dir);
+  writeFileSync(loose, "x");
+  age(loose);
+  age(join(claude, "-home-me-repo"));
+  age(claude);
+  const { findings } = await scan({ ...ctx, live: [join(working, "f")] }, ["tmp"]);
+  expect(
+    findings
+      .filter(eligible)
+      .flatMap((finding) => finding.paths)
+      .sort(),
+  ).toEqual([loose, magick, ended].sort());
+  expect(findings.find((finding) => finding.paths.includes(working))?.blockers.join()).toContain("in use");
+  // A single entry is named by its path, so a plan can take it by path.
+  expect(pickById(findings, [ended]).chosen.flatMap((finding) => finding.paths)).toEqual([ended]);
+});
+
+test("CLAUDE_CODE_TMPDIR comes from the environment and from Claude Code's user settings", () => {
+  mkdirSync(join(home, ".claude"));
+  writeFileSync(join(home, ".claude/settings.json"), JSON.stringify({ env: { CLAUDE_CODE_TMPDIR: "/srv/ctmp" } }));
+  expect(defaultPaths(home, {}).claudeTmp).toEqual(["/srv/ctmp"]);
+  expect(defaultPaths(home, { CLAUDE_CODE_TMPDIR: "/var/ctmp" }).claudeTmp).toEqual(["/var/ctmp", "/srv/ctmp"]);
+  rmSync(join(home, ".claude/settings.json"));
+  expect(defaultPaths(home, {}).claudeTmp).toEqual([]);
+});
+
+test("unclaimed agent scratch is offered at medium risk once idle for --stale-days, leaving claimed and fresh scratch", async () => {
+  const scratch = join(home, ".cache/agent-scratch");
+  const target = join(scratch, "build-target");
+  const claimed = join(scratch, "claimed");
+  const recent = join(scratch, "recent");
+  for (const dir of [target, claimed, recent]) staleDir(dir);
+  // Older than the one-day temp window, younger than the seven-day --stale-days one.
+  const days3 = new Date(Date.now() - 3 * 86_400_000);
+  utimesSync(join(recent, "f"), days3, days3);
+  writeLedger(ctx.paths, { holds: [], claims: [{ path: claimed, actor: "a", at: "now" }] });
+  const { findings } = await scan(ctx, ["tmp"]);
+  const ready = findings.filter(eligible);
+  expect(ready.map((finding) => [finding.paths, finding.risk])).toEqual([[[target], "medium"]]);
+  expect(findings.flatMap((finding) => finding.paths)).not.toContain(claimed);
+  expect(findings.find((finding) => finding.paths.includes(recent))?.blockers.join()).toContain("touched");
+  expect(bulkPlan(findings, "low")).toEqual([]);
+  expect(pickById(findings, [target]).chosen).toEqual(ready);
+  // A claim on the whole scratch root makes its entries disposable one by one, instead of one finding never idle.
+  writeLedger(ctx.paths, { holds: [], claims: [{ path: scratch, actor: "a", at: "now" }] });
+  const rooted = await scan(ctx, ["tmp", "agent"]);
+  expect(rooted.findings.filter(eligible).map((finding) => [finding.category, finding.paths, finding.risk])).toEqual([
+    ["tmp", [target, claimed], "low"],
+  ]);
+});
+
 test("claims refuse home, its parents and repositories outside a scratch root", async () => {
   const roots = scratchRoots(home, ["~/batch"]);
   const repo = join(home, "repo");

@@ -60,7 +60,13 @@ const cachePath = (paths: Paths) => join(paths.state, "scan-cache.json");
 
 /** What decides which category holds a path. The idle windows only decide a blocker, never the owner. */
 function ownerFingerprint(context: Context): string {
-  const inputs = { schemaVersion, home: context.paths.home, config: context.config };
+  const inputs = {
+    schemaVersion,
+    home: context.paths.home,
+    tmp: context.paths.tmp,
+    claudeTmp: context.paths.claudeTmp,
+    config: context.config,
+  };
   return createHash("sha256").update(JSON.stringify(inputs)).digest("hex").slice(0, 16);
 }
 

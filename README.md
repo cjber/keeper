@@ -108,8 +108,10 @@ process has a file or its working directory there, a process listens on a socket
 a process of that session is still running, or a lock file names a process that is still alive. X and session files
 (`.X<n>-lock`, `.X11-unix`, `.ICE-unix`, `.font-unix`, `.XIM-unix`, `.Test-unix`) are never offered. Entries over 100M are listed one by one; the rest are grouped by name, with
 a blocked row per group that counts what is waiting and why. Holds, claims and keeper's own state are never included, except that a claim on one of these directories as a whole
-covers its entries one by one. Agent scratch no claim covers is medium risk, so it is planned only by id or path, or with
-`--max-risk medium`. A single entry is named by its path, so `keeper plan PATH` takes it.
+covers its entries one by one. Agent scratch is always medium risk, so it is planned only by id or path, or with
+`--max-risk medium`, and an entry that is or holds a git checkout with uncommitted files or commits on no remote is
+blocked. A temp dir that holds home or is home's `.cache`, `.config` or `.local` is not scanned. A single entry is
+named by its path, so `keeper plan PATH` takes it.
 
 ## What it finds
 
@@ -122,7 +124,7 @@ covers its entries one by one. Agent scratch no claim covers is medium risk, so 
 | `agent` | Output in configured roots, and paths agents claimed as scratch | low |
 | `build` | Git-ignored `target`, `node_modules`, `.next`, `.turbo` and `.venv` with no file written for 3 days | low |
 | `transcripts` | Claude Code and Codex transcripts over 14 days old | low |
-| `tmp` | Your entries in `$TMPDIR` or `/tmp` and Claude Code's temp dir untouched for a day, and in agent scratch untouched for `--stale-days`, with nothing open or listening in them | low, unclaimed agent scratch medium |
+| `tmp` | Your entries in `$TMPDIR` or `/tmp` and Claude Code's temp dir untouched for a day, and in agent scratch untouched for `--stale-days`, with nothing open or listening in them | low, agent scratch medium |
 | `package-cache` | Unreferenced uv and pnpm entries, and npm and bun caches over 2G | low |
 | `docker` | Dangling images and build cache unused for 7 days; unused volumes are reported only | low, volumes report only |
 | `logs` | Configured logs over 50M, cut to their last 5M | low |

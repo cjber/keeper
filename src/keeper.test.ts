@@ -746,12 +746,71 @@ test("unclaimed agent scratch is offered at medium risk once idle for --stale-da
   expect(findings.find((finding) => finding.paths.includes(recent))?.blockers.join()).toContain("touched");
   expect(bulkPlan(findings, "low")).toEqual([]);
   expect(pickById(findings, [target]).chosen).toEqual(ready);
-  // A claim on the whole scratch root makes its entries disposable one by one, instead of one finding never idle.
+  // A claim on the whole scratch root makes its entries offered one by one, instead of one finding never idle, and
+  // still never unattended.
   writeLedger(ctx.paths, { holds: [], claims: [{ path: scratch, actor: "a", at: "now" }] });
   const rooted = await scan(ctx, ["tmp", "agent"]);
   expect(rooted.findings.filter(eligible).map((finding) => [finding.category, finding.paths, finding.risk])).toEqual([
-    ["tmp", [target, claimed], "low"],
+    ["tmp", [target, claimed], "medium"],
   ]);
+  expect(bulkPlan(rooted.findings, "low")).toEqual([]);
+});
+
+test("a clone in agent scratch with work no remote holds is blocked", async () => {
+  const scratch = join(home, ".cache/agent-scratch");
+  const clone = join(scratch, "clone");
+  const pushed = join(scratch, "job");
+  mkdirSync(clone, { recursive: true });
+  await git(clone, "init", "-q");
+  writeFileSync(join(clone, "work"), "x");
+  mkdirSync(join(pushed, "repo"), { recursive: true });
+  await git(join(pushed, "repo"), "init", "-q");
+  await git(
+    join(pushed, "repo"),
+    "-c",
+    "user.email=a@b",
+    "-c",
+    "user.name=a",
+    "commit",
+    "-q",
+    "--allow-empty",
+    "-m",
+    "x",
+  );
+  await git(join(pushed, "repo"), "update-ref", "refs/remotes/origin/main", "HEAD");
+  const later = { ...ctx, now: Date.now() + 30 * 86_400_000 };
+  const { findings } = await scan(later, ["tmp"]);
+  expect(findings.find((finding) => finding.paths.includes(clone))?.blockers.join()).toContain("git checkout");
+  expect(findings.filter(eligible).flatMap((finding) => finding.paths)).toEqual([pushed]);
+});
+
+test("nested, repeated, symlinked and unsafe temp roots are each judged once and never offered whole", async () => {
+  const uid = process.getuid?.() ?? -1;
+  const real = join(home, "real-ctmp");
+  const link = join(home, "ctmp-link");
+  const nested = join(ctx.paths.tmp, "ctmp");
+  const scratch = join(home, ".cache/agent-scratch");
+  for (const dir of [real, nested, scratch]) mkdirSync(dir, { recursive: true });
+  symlinkSync(real, link);
+  ctx.paths.claudeTmp = [link, nested, scratch, join(home, ".cache")];
+  const working = join(real, `claude-${uid}`, "-home-me-repo", "036d2f07-3307-4ab9-9ed6-f424cfea2fce");
+  const inner = join(nested, `claude-${uid}`, "-home-me-repo", "0041fe6b-a6c5-41a7-93e6-192e1d4b5eae");
+  const big = join(scratch, "big");
+  for (const dir of [working, inner, big]) staleDir(dir);
+  writeFileSync(join(big, "blob"), Buffer.alloc(101 * 1024 ** 2));
+  age(join(big, "blob"));
+  const lock = join(real, ".X9-lock");
+  writeFileSync(lock, "999999999\n");
+  age(lock);
+  const later = { ...ctx, now: Date.now() + 30 * 86_400_000, live: [join(working, "f"), join(inner, "f")] };
+  const { findings, warnings } = await scan(later, ["tmp"]);
+  expect(warnings.join()).toContain(`${join(home, ".cache")} holds home or a repository`);
+  const paths = findings.flatMap((finding) => finding.paths);
+  expect(paths.filter((path) => path === big)).toHaveLength(1);
+  expect(paths).not.toContain(nested);
+  expect(paths).not.toContain(lock);
+  for (const dir of [working, inner])
+    expect(findings.find((finding) => finding.paths.includes(dir))?.blockers.join()).toContain("in use");
 });
 
 test("claims refuse home, its parents and repositories outside a scratch root", async () => {

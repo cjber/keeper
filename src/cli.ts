@@ -448,7 +448,8 @@ async function dispatch(
         ...ledger,
         claims: [...ledger.claims.filter((item) => item.path !== path), claim],
       }));
-      forget(paths, ["agent"]); // Claimed paths are scanned as agent output.
+      // Claimed paths are scanned as agent output, and a claim keeps a temp entry out of `tmp`.
+      forget(paths, ["agent", "tmp"]);
       audit(paths, "claim", claim);
       return { value: claim, text: `claimed ${path}` };
     }
@@ -462,7 +463,7 @@ async function dispatch(
         claims: ledger.claims.filter((item) => item.path !== path),
       }));
       const released = [...before.holds, ...before.claims].some((item) => item.path === path);
-      forget(paths, ["agent"]);
+      forget(paths, ["agent", "tmp"]);
       audit(paths, "release", { path });
       return {
         value: { path, released },

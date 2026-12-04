@@ -155,7 +155,7 @@ test("a folder of repositories with a .git stub is skipped, and its repositories
   mkdirSync(repo);
   await git(repo, "init", "-q");
   const listing = { ...ctx, config: { ...ctx.config, repoRoots: [home] } };
-  expect(await primaryCheckouts(listing)).toEqual([repo]);
+  expect(primaryCheckouts(listing)).toEqual([repo]);
   const report = await scan(listing, ["worktree"]);
   expect(report.warnings).toEqual([]);
 });

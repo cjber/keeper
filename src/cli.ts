@@ -29,7 +29,7 @@ import {
   readPlan,
 } from "./ops";
 import { defaultAppStaleDays, defaultStaleDays, primaryCheckouts, targetIds } from "./scanners";
-import { defaultPaths, run, scopedLocation, scratchRoots, waitFor } from "./system";
+import { defaultPaths, limitChildren, run, scopedLocation, scratchRoots, waitFor } from "./system";
 import { installCron, installSystemd, lastServiceResult, removeSchedule, scheduleStatus } from "./timer";
 import {
   bulkEligible,
@@ -288,10 +288,17 @@ function oldTrashText(oldTrash: OldTrash | undefined): string {
   return `\ndeleted the trash an older keeper left: ${size(oldTrash.bytes)} in ${count(oldTrash.transactions, "transaction")}${kept.join("")}`;
 }
 
+/**
+ * The timer runs auto in the background while the machine may be busy, and nobody waits on it, so it starts git and du
+ * children two at a time rather than the dozen an interactive scan uses.
+ */
+const autoChildren = 2;
+
 async function auto(): Promise<{ value: { summary: string } & Record<string, unknown>; code: number }> {
+  limitChildren(autoChildren);
   const ctx = context();
   // Freshen first, so the scan judges worktrees against the default branch as it is now.
-  const repos = ctx.config.freshen ? await primaryCheckouts(ctx) : [];
+  const repos = ctx.config.freshen ? primaryCheckouts(ctx) : [];
   const freshened = await Promise.all(repos.map(freshen));
   const report = await cachedScan(ctx, { reuse: false });
   const ready = report.findings.filter((finding) => bulkEligible(finding) && finding.risk === "low");

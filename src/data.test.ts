@@ -49,7 +49,7 @@ test("a recent category is reused until its max age, a full rescan or a forget",
   const reused = await cachedScan({ ...ctx, now: ctx.now + 5 * minute }, { only: ["agent"] });
   expect(reused.cached).toEqual(["agent"]);
   expect(reused.findings).toHaveLength(1);
-  expect(reused.categoryScannedAt.agent).toBe(first.scannedAt);
+  expect(reused.categoryScannedAt.agent).toBe(first.categoryScannedAt.agent);
   const expired = await cachedScan({ ...ctx, now: ctx.now + 61 * minute }, { only: ["agent"] });
   expect(expired.findings).toHaveLength(0);
   mkdirSync(join(home, "batch"));
@@ -57,6 +57,22 @@ test("a recent category is reused until its max age, a full rescan or a forget",
   await cachedScan(ctx, { reuse: false, only: ["agent"] });
   forget(ctx.paths, ["agent"]);
   expect((await cachedScan(ctx, { only: ["agent"] })).cached).toEqual([]);
+});
+
+test("a category is stamped when it finishes, so a slow scan is not stale the moment it is stored", async () => {
+  const slow = { ...ctx, docker: () => Bun.sleep(50).then(() => undefined) };
+  const first = await cachedScan(slow, { only: ["docker"] });
+  expect(Date.parse(first.categoryScannedAt.docker as string) - ctx.now).toBeGreaterThanOrEqual(50);
+  // Stamped with its start, an hour later it would be past docker's hour and rescanned.
+  expect((await cachedScan({ ...slow, now: ctx.now + 60 * minute }, { only: ["docker"] })).cached).toEqual(["docker"]);
+});
+
+test("a checkout in a worktree root plans through the worktree category alone, scanned or not", () => {
+  const checkout = join(home, ".worktrees", "repo", "cb-done");
+  mkdirSync(checkout, { recursive: true });
+  writeFileSync(join(checkout, ".git"), "gitdir: /elsewhere\n");
+  expect(categoriesOf(ctx, [checkout])).toEqual(["worktree"]);
+  expect(categoriesOf(ctx, [join(checkout, "node_modules")])).toBeUndefined();
 });
 
 test("planning known ids rescans only their categories, and an unknown id rescans everything", async () => {

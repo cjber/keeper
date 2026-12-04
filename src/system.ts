@@ -24,7 +24,12 @@ export interface Result {
  * Spawning blocks the calling thread for about a millisecond per child, and a scan starts thousands.
  * Started all at once they freeze the wizard and flood a machine that is already loaded, so few run at a time.
  */
-const maxChildren = 12;
+let maxChildren = 12;
+
+/** Lowers how many children run at once, for a run nobody waits on, such as `keeper auto`. */
+export function limitChildren(limit: number): void {
+  maxChildren = limit;
+}
 let children = 0;
 const waiting: (() => void)[] = [];
 

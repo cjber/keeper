@@ -7,6 +7,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+- **`scan` finds Claude Code temp dirs and unclaimed agent scratch.** The `tmp` category now covers `CLAUDE_CODE_TMPDIR`
+  (from the environment or Claude Code's user settings), judges every entry inside `claude-<uid>` rather than only
+  session dirs, and lists `~/.cache/agent-scratch` entries one by one at medium risk, so the unattended timer never takes
+  scratch. A checkout holding uncommitted files or commits on no remote is blocked.
+- **`scan --cached` reuses finished scans, and `plan PATH` no longer hangs.** Categories are stamped when they finish,
+  so a long worktree scan is no longer stale on arrival. A path inside a worktree root maps to the worktree category
+  without a full scan, and worktree discovery reads git's layout instead of spawning git per checkout.
+- **`keeper auto` is lighter.** It runs two children at a time and checks PR ancestry before running `git cherry`,
+  only on PRs that landed.
+
 - **`tmp` finds Claude Code's temp dir and agent scratch.** It now also scans `CLAUDE_CODE_TMPDIR`, read from the
   environment or Claude Code's user settings so the timer sees it too, and its `claude-<uid>` directory: session
   directories one by one as before, and the other entries a session's tools leave there, such as ImageMagick temp. Each

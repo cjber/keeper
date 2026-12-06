@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+- **Slow worktree plans report progress.** While Keeper checks worktree histories and sizes files, it reports progress
+  on stderr. The plan result stays on stdout, including when using `--json`.
+
 ## [0.11.1] - 2026-12-06
 
 - **`apply` no longer fails busy while `keeper auto` runs.** Apply and auto scan and measure without the lock and take

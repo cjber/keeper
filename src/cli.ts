@@ -302,6 +302,7 @@ function oldTrashText(oldTrash: OldTrash | undefined): string {
  * children two at a time rather than the dozen an interactive scan uses.
  */
 const autoChildren = 2;
+const planProgressMs = 2000;
 
 async function auto(): Promise<{ value: { summary: string } & Record<string, unknown>; code: number }> {
   limitChildren(autoChildren);
@@ -374,12 +375,27 @@ async function dispatch(
       };
     }
     case "plan": {
-      const ctx = context(flags.staleDays, flags.appStaleDays);
+      let progress: string | undefined;
+      const ctx = {
+        ...context(flags.staleDays, flags.appStaleDays),
+        worktreeProgress: (message: string) => {
+          progress = message;
+        },
+      };
       // Targets found in the last scan rescan only their own categories, rather than every category on the machine.
       const only = flags.category ?? (rest.length ? categoriesOf(ctx, rest) : undefined);
       // Named targets are the only findings a plan can take, so they are the only ones worth inspecting.
       const named = { ...ctx, named: new Set(rest.flatMap(targetIds)) };
-      const report = await cachedScan(rest.length ? named : ctx, { reuse: false, only });
+      const timer = setInterval(() => {
+        if (progress) console.error(`keeper: ${progress}`);
+      }, planProgressMs);
+      const report = await cachedScan(rest.length ? named : ctx, {
+        reuse: false,
+        only,
+        done: (category) => {
+          if (category === "worktree") progress = undefined;
+        },
+      }).finally(() => clearInterval(timer));
       const { chosen, skipped } = rest.length
         ? pickById(report.findings, rest)
         : { chosen: bulkPlan(report.findings, flags.maxRisk), skipped: [] };

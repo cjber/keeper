@@ -1430,6 +1430,34 @@ test("a gh that never returns is asked once, then leaves its repo's worktrees bl
   expect(report.findings[0]?.blockers.join()).toContain("could not be listed");
 });
 
+test("a slow worktree plan reports progress on stderr and keeps its JSON result on stdout", async () => {
+  await worktree("slow-plan");
+  const bin = join(home, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "gh"), "#!/bin/sh\nsleep 3\nprintf 'HTTP/2.0 200 OK\\r\\n\\r\\n[]'\n", { mode: 0o755 });
+  const script = `import { runCli } from ${JSON.stringify(join(import.meta.dir, "cli.ts"))};
+    process.exit(await runCli(["plan", "--category", "worktree", "--json"]));`;
+  const child = Bun.spawn([process.execPath, "-e", script], {
+    env: {
+      PATH: `${bin}:${process.env.PATH}`,
+      HOME: home,
+      XDG_CONFIG_HOME: join(home, ".config"),
+      XDG_CACHE_HOME: join(home, ".cache"),
+      XDG_STATE_HOME: ctx.paths.state,
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect(code).toBe(exit.ok);
+  expect(JSON.parse(stdout)).toMatchObject({ id: expect.any(String) });
+  expect(stderr).toContain("keeper: checked 0/1 worktree checkouts");
+}, 10_000);
+
 test("a scan for named ids reports only them, and is never reused as a complete scan", async () => {
   const config = { ...ctx.config, agentRoots: ["~/batch", "~/other"] };
   for (const name of ["batch", "other"]) {

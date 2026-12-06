@@ -7,6 +7,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+- **`apply` no longer fails busy while `keeper auto` runs.** Apply and auto scan and measure without the lock and take
+  it for one finding's mutation at a time, rechecking holds and whether the paths are still there under it, so a
+  finding a concurrent apply already deleted is skipped as gone. A run that finds the lock held waits up to five
+  minutes in turn instead of failing at once.
+
 ## [0.11.0] - 2026-12-04
 
 - **`scan` finds Claude Code temp dirs and unclaimed agent scratch.** The `tmp` category now covers `CLAUDE_CODE_TMPDIR`

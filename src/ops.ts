@@ -14,7 +14,7 @@ import {
 import { dirname, join } from "node:path";
 import { archiveDir, archiveWorktree, expireArchives as expireOlder } from "./archive";
 import { forget, forgetUnder } from "./cache";
-import { audit, withLock } from "./ledger";
+import { audit, BusyError, withLock } from "./ledger";
 import type { Config, Context } from "./scanners";
 import {
   defaultAppStaleDays,
@@ -27,6 +27,7 @@ import {
   scan,
   targetIds,
   tempRoots,
+  withHolds,
 } from "./scanners";
 import {
   defaultPaths,
@@ -567,44 +568,13 @@ async function execute(finding: Finding, ctx: Context, trail: Trail): Promise<{ 
 }
 
 /**
- * What each planned delete finding would free on its own, from a rescan and one `freedBytes` walk per finding,
- * all before the lock is taken: the walks are full tree walks, so they must not hold the lock other keeper runs
- * wait on, and no walk may sit between the under-lock eligibility check and its deletion. A finding the
- * measurement rescan did not return gets no entry, and records 0 if it still deletes.
+ * Rescans and re-matches ids first: a plan is approval for the state it saw, not for whatever is there now.
+ *
+ * The rescan and the size walks run before any lock, because they can take minutes on a loaded machine and another
+ * keeper run must not wait on them. Each finding then takes the lock for its own mutation alone, and re-checks under
+ * it what another keeper run can change: a hold, and whether a concurrent apply already deleted its paths.
  */
-async function measuredFreed(plan: Plan, ctx: Context): Promise<Map<string, number>> {
-  const scanned = await scan(
-    {
-      ...ctx,
-      staleDays: plan.staleDays,
-      appStaleDays: plan.appStaleDays ?? ctx.appStaleDays,
-      named: new Set(plan.findingIds),
-    },
-    plan.categories,
-  );
-  const wanted = new Set(plan.findingIds);
-  const measured = new Map<string, number>();
-  for (const finding of scanned.findings)
-    if (wanted.has(finding.id) && finding.action === "delete")
-      measured.set(finding.id, (await freedBytes(finding.paths)) ?? finding.bytes);
-  return measured;
-}
-
-/** Rescans and re-matches ids first: a plan is approval for the state it saw, not for whatever is there now. */
 export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
-  const measured = await measuredFreed(plan, ctx);
-  return withLock(ctx.paths, async () => {
-    const outcome = await applyUnlocked(plan, ctx, measured);
-    // After the rescan, so a stale plan does not empty the trash it never applied anything beside.
-    const oldTrash = await emptyOldTrashUnlocked(ctx.paths, ctx.config);
-    if (oldTrash) outcome.oldTrash = oldTrash;
-    forget(ctx.paths, plan.categories);
-    audit(ctx.paths, "apply", { plan: plan.id, ...outcome });
-    return outcome;
-  });
-}
-
-async function applyUnlocked(plan: Plan, ctx: Context, measured: ReadonlyMap<string, number>): Promise<Outcome> {
   const current = new Map(
     (
       await scan(
@@ -628,36 +598,46 @@ async function applyUnlocked(plan: Plan, ctx: Context, measured: ReadonlyMap<str
     reniced: 0,
     stopped: 0,
   };
+  const stale = (findingId: string, reason: string) => {
+    outcome.stale.push(findingId);
+    outcome.staleReasons[findingId] = reason;
+  };
+  // Each delete finding is measured standalone, all before the first deletion, so a file two findings share by hard link
+  // counts for neither. Non-delete actions keep their size.
+  const measured = new Map<string, number>();
+  for (const finding of current.values())
+    if (eligible(finding) && plan.states?.[finding.id] === finding.state && finding.action === "delete")
+      measured.set(finding.id, (await freedBytes(finding.paths)) ?? finding.bytes);
+  const blocked = (finding: Finding) => `blocked now: ${finding.blockers.join("; ") || finding.action}`;
   for (const findingId of plan.findingIds) {
     const finding = current.get(findingId);
     if (!finding || !eligible(finding) || finding.state !== plan.states?.[findingId]) {
-      outcome.stale.push(findingId);
       // A blocker comes first: a failed lookup during the rescan also moves the state, and the blocker names why.
-      outcome.staleReasons[findingId] = !finding
-        ? "gone since the plan"
-        : !eligible(finding)
-          ? `blocked now: ${finding.blockers.join("; ") || finding.action}`
-          : "changed since the plan";
+      stale(
+        findingId,
+        !finding ? "gone since the plan" : !eligible(finding) ? blocked(finding) : "changed since the plan",
+      );
       continue;
     }
-    // The rescan ran before this deletion, so a delete whose paths have all gone since then is stale, not a success.
-    if (finding.action === "delete" && finding.paths.length && !finding.paths.some(present)) {
-      outcome.stale.push(findingId);
-      outcome.staleReasons[findingId] = "gone since the plan";
-      continue;
-    }
+    const freed = measured.get(findingId) ?? finding.bytes;
     const trail: Trail = { deleted: [] };
     const { deleted } = trail;
     try {
-      // Measured standalone before the lock, per finding: see `measuredFreed`. Non-delete actions keep their size.
-      const freed = finding.action === "delete" ? (measured.get(findingId) ?? 0) : finding.bytes;
-      const done = await execute(finding, ctx, trail);
-      outcome.applied.push(findingId);
-      outcome.bytes += freed;
-      outcome.reniced += done.reniced;
-      outcome.stopped += done.stopped;
-      if (deleted.length || trail.archive)
-        outcome.deleted.push({ id: findingId, paths: deleted, bytes: freed, archive: trail.archive });
+      await withLock(ctx.paths, async () => {
+        // A hold is written under this lock, so one taken since the rescan is seen here.
+        const [held] = withHolds(ctx, [finding]);
+        if (held && !eligible(held)) return stale(findingId, blocked(held));
+        // A delete whose paths have all gone since the rescan, such as to a concurrent apply, is stale, not a success.
+        if (finding.action === "delete" && finding.paths.length && !finding.paths.some(present))
+          return stale(findingId, "gone since the plan");
+        const done = await execute(finding, ctx, trail);
+        outcome.applied.push(findingId);
+        outcome.bytes += freed;
+        outcome.reniced += done.reniced;
+        outcome.stopped += done.stopped;
+        if (deleted.length || trail.archive)
+          outcome.deleted.push({ id: findingId, paths: deleted, bytes: freed, archive: trail.archive });
+      });
     } catch (error) {
       outcome.failed.push({ id: findingId, error: String(error) });
       if (deleted.length || trail.archive)
@@ -668,6 +648,15 @@ async function applyUnlocked(plan: Plan, ctx: Context, measured: ReadonlyMap<str
     ctx.paths,
     outcome.deleted.flatMap((entry) => entry.paths),
   );
+  // After the rescan, so a stale plan does not empty the trash it never applied anything beside. A run still holding
+  // the lock leaves it to the next apply: the deletions above are logged either way.
+  const oldTrash = await withLock(ctx.paths, () => emptyOldTrashUnlocked(ctx.paths, ctx.config)).catch((error) => {
+    if (error instanceof BusyError) return undefined;
+    throw error;
+  });
+  if (oldTrash) outcome.oldTrash = oldTrash;
+  forget(ctx.paths, plan.categories);
+  audit(ctx.paths, "apply", { plan: plan.id, ...outcome });
   return outcome;
 }
 

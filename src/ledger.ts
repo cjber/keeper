@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { appendFileSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Paths, writeAtomically } from "./system";
 
@@ -109,23 +109,70 @@ export function alive(pid: number | undefined): boolean {
   }
 }
 
-/** One mutation at a time across every agent. A lock left by a dead process is taken over. */
-export async function withLock<T>(paths: Paths, work: () => Promise<T>): Promise<T> {
+/**
+ * How long a mutation waits for another run's. Each holder keeps the lock for one mutation, such as one finding's
+ * deletion, never for a scan, so the wait is that long only behind a stuck run or an older keeper.
+ */
+export const lockWaitMs = 5 * 60_000;
+const lockPollMs = 100;
+
+/** The pid in a lock file while that process lives, or undefined when the file is gone or its owner is dead. */
+function holder(file: string): number | undefined {
+  let owner: number;
+  try {
+    owner = Number(readFileSync(file, "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  return alive(owner) ? owner : undefined;
+}
+
+/**
+ * Creates `file` holding this pid, or returns the live pid that holds it. The pid is written before the link, so a
+ * reader never sees an empty file and takes it for a dead owner's. A file left by a dead process is taken over.
+ */
+function take(file: string): number | undefined {
+  const mine = `${file}.${process.pid}`;
+  writeFileSync(mine, String(process.pid));
+  try {
+    for (;;) {
+      try {
+        linkSync(mine, file);
+        return undefined;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      const owner = holder(file);
+      if (owner !== undefined) return owner;
+      rmSync(file, { force: true });
+    }
+  } finally {
+    rmSync(mine, { force: true });
+  }
+}
+
+/**
+ * One mutation at a time across every agent. A caller that finds the lock held waits up to `waitMs` for it, and the
+ * first waiter queues in `lock.next`, so a run that takes the lock again right after releasing it cannot starve it.
+ */
+export async function withLock<T>(paths: Paths, work: () => Promise<T>, waitMs = lockWaitMs): Promise<T> {
   mkdirSync(paths.state, { recursive: true });
   const lock = join(paths.state, "lock");
-  let fd: number;
+  const next = join(paths.state, "lock.next");
+  const deadline = Date.now() + waitMs;
+  let queued = false;
   try {
-    fd = openSync(lock, "wx");
-  } catch (error) {
-    // Only an existing lock is read. Any other failure (EACCES, EROFS) is the real one: there is no lock to read.
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const owner = Number(readFileSync(lock, "utf8"));
-    if (alive(owner)) throw new BusyError(`another keeper run holds the lock (pid ${owner})`);
-    rmSync(lock, { force: true });
-    fd = openSync(lock, "wx");
+    for (;;) {
+      const owner = (queued ? undefined : holder(next)) ?? take(lock);
+      if (owner === undefined) break;
+      if (!queued) queued = take(next) === undefined;
+      if (Date.now() >= deadline) throw new BusyError(`another keeper run holds the lock (pid ${owner})`);
+      await Bun.sleep(lockPollMs);
+    }
+  } finally {
+    if (queued) rmSync(next, { force: true });
   }
-  writeSync(fd, String(process.pid));
-  closeSync(fd);
   try {
     return await work();
   } finally {

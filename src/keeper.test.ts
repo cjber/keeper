@@ -956,7 +956,8 @@ test("an unwritable state directory reports the permission error, not a missing 
 test("a live lock makes a second mutation fail as busy, and a dead lock is taken over", async () => {
   mkdirSync(ctx.paths.state, { recursive: true });
   writeFileSync(join(ctx.paths.state, "lock"), String(process.pid));
-  await expect(withLock(ctx.paths, async () => 1)).rejects.toBeInstanceOf(BusyError);
+  await expect(withLock(ctx.paths, async () => 1, 0)).rejects.toBeInstanceOf(BusyError);
+  expect(existsSync(join(ctx.paths.state, "lock.next"))).toBe(false);
   writeFileSync(join(ctx.paths.state, "lock"), "999999999");
   expect(await withLock(ctx.paths, async () => 1)).toBe(1);
   expect(existsSync(join(ctx.paths.state, "lock"))).toBe(false);
@@ -967,11 +968,81 @@ test("a hold waits for the lock, so it cannot land in the middle of an apply", a
   writeFileSync(join(ctx.paths.state, "lock"), String(process.pid));
   const hold = { path: home, until: "2099-01-01T00:00:00Z", reason: "r", actor: "a" };
   const add = (ledger: Ledger) => ({ ...ledger, holds: [hold] });
-  await expect(updateLedger(ctx.paths, add)).rejects.toBeInstanceOf(BusyError);
+  const waiting = updateLedger(ctx.paths, add);
   expect(readLedger(ctx.paths).holds).toEqual([]);
   rmSync(join(ctx.paths.state, "lock"));
-  await updateLedger(ctx.paths, add);
+  await waiting;
   expect(readLedger(ctx.paths).holds).toEqual([hold]);
+});
+
+test("a queued waiter goes before a run that finds the lock free, and a dead waiter is passed over", async () => {
+  mkdirSync(ctx.paths.state, { recursive: true });
+  const next = join(ctx.paths.state, "lock.next");
+  // The parent is another live process, standing in for a keeper run already waiting.
+  writeFileSync(next, String(process.ppid));
+  await expect(withLock(ctx.paths, async () => 1, 0)).rejects.toBeInstanceOf(BusyError);
+  expect(readFileSync(next, "utf8")).toBe(String(process.ppid));
+  writeFileSync(next, "999999999");
+  expect(await withLock(ctx.paths, async () => 1, 0)).toBe(1);
+  expect(existsSync(join(ctx.paths.state, "lock"))).toBe(false);
+});
+
+test("apply scans without the lock, so another apply runs during its scan, and mutates only under the lock", async () => {
+  const path = await worktree("sweep");
+  age(path);
+  age(join(home, "sweep-main/.git/worktrees/sweep/logs/HEAD"));
+  const batch = join(home, "batch");
+  mkdirSync(batch);
+  writeFileSync(join(batch, "out"), "data");
+  age(batch);
+  // The delete hook runs inside the mutation, and records who holds the lock then.
+  const lockSeen = join(home, "lock-seen");
+  const hook = join(home, "hook.sh");
+  writeFileSync(hook, `#!/bin/sh\ncat "${join(ctx.paths.state, "lock")}" > "${lockSeen}"\n`);
+  chmodSync(hook, 0o755);
+  const hooked = { ...ctx, config: { ...ctx.config, deleteHook: hook }, pullRequests: async () => [] };
+  const [sweep] = (await scan(hooked, ["worktree"])).findings;
+  const [agent] = (await scan(ctx, ["agent"])).findings;
+  expect(sweep?.blockers).toEqual([]);
+  const targeted = await createPlan(ctx.paths, [agent as Finding], 7);
+  // Every pull request lookup happens during the sweep's rescan: the lock must be free, and a targeted apply succeeds.
+  let during: Awaited<ReturnType<typeof applyPlan>> | undefined;
+  const probing = {
+    ...hooked,
+    pullRequests: async () => {
+      await withLock(ctx.paths, async () => undefined, 0);
+      during ??= await applyPlan(targeted, ctx);
+      return [];
+    },
+  };
+  const outcome = await applyPlan(await createPlan(ctx.paths, [sweep as Finding], 7), probing);
+  expect(during?.applied).toEqual([agent?.id as string]);
+  expect(existsSync(batch)).toBe(false);
+  expect(outcome.applied).toEqual([sweep?.id as string]);
+  expect(existsSync(path)).toBe(false);
+  expect(readFileSync(lockSeen, "utf8")).toBe(String(process.pid));
+  expect(existsSync(join(ctx.paths.state, "lock"))).toBe(false);
+});
+
+test("apply waits for a mutation another run holds the lock for, then skips what that run deleted", async () => {
+  const batch = join(home, "batch");
+  mkdirSync(batch);
+  writeFileSync(join(batch, "out"), "data");
+  age(batch);
+  const { findings } = await scan(ctx, ["agent"]);
+  const plan = await createPlan(ctx.paths, findings, 7);
+  mkdirSync(ctx.paths.state, { recursive: true });
+  const lock = join(ctx.paths.state, "lock");
+  writeFileSync(lock, String(process.pid));
+  const applying = applyPlan(plan, ctx);
+  // The other run deletes the same path while apply waits on its lock, then releases it.
+  for (let i = 0; i < 200 && !existsSync(join(ctx.paths.state, "lock.next")); i++) await Bun.sleep(25);
+  expect(existsSync(batch)).toBe(true);
+  rmSync(batch, { recursive: true });
+  rmSync(lock);
+  const outcome = await applying;
+  expect(outcome.applied).toEqual([]);
+  expect(outcome.staleReasons[findings[0]?.id as string]).toBe("gone since the plan");
 });
 
 /** A trash directory as an older keeper left it: one directory per transaction, each holding its manifest. */

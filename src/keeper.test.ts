@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import {
   chmodSync,
   existsSync,
@@ -25,7 +26,17 @@ import { expireArchives } from "./archive";
 import { cachedScan, categoriesOf, lastKnown } from "./cache";
 import { claimRefusal, health, runCli, schema } from "./cli";
 import { freshen } from "./freshen";
-import { actor, BusyError, type Ledger, readLedger, updateLedger, withLock, writeLedger } from "./ledger";
+import {
+  actor,
+  BusyError,
+  type Ledger,
+  lockWaitMs,
+  readAudit,
+  readLedger,
+  updateLedger,
+  withLock,
+  writeLedger,
+} from "./ledger";
 import { applyPlan, bulkPlan, context, createPlan, emptyOldTrash, loadConfig, pickById, readPlan } from "./ops";
 import {
   type Context,
@@ -1043,6 +1054,125 @@ test("apply waits for a mutation another run holds the lock for, then skips what
   const outcome = await applying;
   expect(outcome.applied).toEqual([]);
   expect(outcome.staleReasons[findings[0]?.id as string]).toBe("gone since the plan");
+});
+
+/** Runs `around` the first time `path` is opened or read by name, wrapping that real call, as another process would. */
+async function racingFirstRead<T>(path: string, around: (real: () => unknown) => unknown, run: () => Promise<T>) {
+  let fired = false;
+  const wrap =
+    <F extends (...args: never[]) => unknown>(real: F) =>
+    (...args: Parameters<F>) => {
+      if (fired || args[0] !== path) return real(...args);
+      fired = true;
+      return around(() => real(...args));
+    };
+  const { openSync, readFileSync } = fs;
+  const spies = [
+    spyOn(fs, "openSync").mockImplementation(wrap(openSync) as typeof openSync),
+    spyOn(fs, "readFileSync").mockImplementation(wrap(readFileSync) as typeof readFileSync),
+  ];
+  try {
+    return await run();
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
+}
+
+test("a lock released and taken again between a failed link and the read is left to its new holder", async () => {
+  mkdirSync(ctx.paths.state, { recursive: true });
+  const lock = join(ctx.paths.state, "lock");
+  writeFileSync(lock, String(process.ppid));
+  const busy = racingFirstRead(
+    lock,
+    (real) => {
+      rmSync(lock);
+      try {
+        return real();
+      } finally {
+        // The parent is another live process, standing in for the run that took the lock in that moment.
+        writeFileSync(lock, String(process.ppid));
+      }
+    },
+    () => withLock(ctx.paths, async () => 1, 0),
+  );
+  await expect(busy).rejects.toBeInstanceOf(BusyError);
+  expect(readFileSync(lock, "utf8")).toBe(String(process.ppid));
+});
+
+test("a dead owner's lock another run has already replaced is left to that run", async () => {
+  mkdirSync(ctx.paths.state, { recursive: true });
+  const lock = join(ctx.paths.state, "lock");
+  writeFileSync(lock, "999999999");
+  const busy = racingFirstRead(
+    lock,
+    (real) => {
+      const read = real();
+      const theirs = join(ctx.paths.state, "theirs");
+      writeFileSync(theirs, String(process.ppid));
+      renameSync(theirs, lock);
+      return read;
+    },
+    () => withLock(ctx.paths, async () => 1, 0),
+  );
+  await expect(busy).rejects.toBeInstanceOf(BusyError);
+  expect(readFileSync(lock, "utf8")).toBe(String(process.ppid));
+  expect(readdirSync(ctx.paths.state).sort()).toEqual(["lock"]);
+});
+
+/** Holds the lock as this process, starts `work`, and returns once it waits in line for the lock. */
+async function waitingOnLock<T>(work: () => Promise<T>): Promise<{ done: Promise<T>; release: () => void }> {
+  mkdirSync(ctx.paths.state, { recursive: true });
+  const lock = join(ctx.paths.state, "lock");
+  writeFileSync(lock, String(process.pid));
+  const done = work();
+  done.catch(() => undefined);
+  for (let i = 0; i < 200 && !existsSync(join(ctx.paths.state, "lock.next")); i++) await Bun.sleep(25);
+  return { done, release: () => rmSync(lock) };
+}
+
+test("a claim made or released after apply's rescan is seen under the lock before the deletion", async () => {
+  const temp = join(ctx.paths.tmp, "build-q8Zr2k");
+  staleDir(temp);
+  const scratch = join(home, ".cache/agent-scratch/job");
+  staleDir(scratch);
+  const claim = (path: string) => ({ path, actor: "a", at: new Date().toISOString() });
+  writeLedger(ctx.paths, { holds: [], claims: [claim(scratch)] });
+  const findings = (await scan(ctx, ["tmp", "agent"])).findings.filter(
+    (finding) => finding.paths.includes(temp) || finding.paths.includes(scratch),
+  );
+  expect(findings.filter(eligible).length).toBe(2);
+  const plan = await createPlan(ctx.paths, findings, 7);
+  const { done, release } = await waitingOnLock(() => applyPlan(plan, ctx));
+  writeLedger(ctx.paths, { holds: [], claims: [claim(temp)] });
+  release();
+  const outcome = await done;
+  expect(outcome.applied).toEqual([]);
+  expect(Object.values(outcome.staleReasons).sort()).toEqual([
+    expect.stringContaining("claimed since the scan"),
+    expect.stringContaining("its claim was released"),
+  ]);
+  expect(existsSync(temp) && existsSync(scratch)).toBe(true);
+});
+
+test("apply stops at the first lock wait that runs out, logs it and fails busy", async () => {
+  const batch = join(home, "batch");
+  staleDir(batch);
+  const venv = join(home, ".cache/pr1-venv");
+  staleDir(venv);
+  const { findings } = await scan(ctx, ["agent"]);
+  expect(findings.filter(eligible).length).toBe(2);
+  const plan = await createPlan(ctx.paths, findings, 7);
+  const { done } = await waitingOnLock(() => applyPlan(plan, ctx));
+  setSystemTime(new Date(Date.now() + lockWaitMs));
+  try {
+    await expect(done).rejects.toBeInstanceOf(BusyError);
+  } finally {
+    setSystemTime();
+  }
+  expect(existsSync(batch) && existsSync(venv)).toBe(true);
+  expect(readAudit(ctx.paths, 1)).toEqual([
+    expect.objectContaining({ event: "apply", applied: [], busy: expect.any(String) }),
+  ]);
 });
 
 /** A trash directory as an older keeper left it: one directory per transaction, each holding its manifest. */

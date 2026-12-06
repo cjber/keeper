@@ -12,7 +12,7 @@ import {
 import { lstat, readdir } from "node:fs/promises";
 import { availableParallelism, loadavg } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { alive, type Hold, liveHolds, readLedger } from "./ledger";
+import { alive, type Claim, type Hold, liveHolds, readLedger } from "./ledger";
 import {
   ageDays,
   expandHome,
@@ -1106,17 +1106,20 @@ function present(path: string): boolean {
   }
 }
 
-async function scanAgent(context: Context): Promise<Finding[]> {
+/** Agent output: the configured roots, the claimed paths other than temp roots, and the matching `~/.cache` entries. */
+function agentRoots(context: Context, claims: readonly Claim[]): string[] {
   const expand = expandHome(context.paths.home);
   const patterns = context.config.agentCachePatterns.map((pattern) => new RegExp(pattern));
   const cached = entries(join(context.paths.home, ".cache")).filter((path) =>
     patterns.some((pattern) => pattern.test(path.slice(path.lastIndexOf("/") + 1))),
   );
   const temp = tempRoots(context.paths);
-  const claimed = readLedger(context.paths)
-    .claims.map((claim) => claim.path)
-    .filter((path) => !temp.includes(path));
-  const roots = [...new Set([...context.config.agentRoots.map(expand), ...claimed, ...cached])].filter(
+  const claimed = claims.map((claim) => claim.path).filter((path) => !temp.includes(path));
+  return [...new Set([...context.config.agentRoots.map(expand), ...claimed, ...cached])];
+}
+
+async function scanAgent(context: Context): Promise<Finding[]> {
+  const roots = agentRoots(context, readLedger(context.paths).claims).filter(
     (path) => selected(context, findingId("agent", path, "").id) && present(path),
   );
   const scratch = scratchRoots(context.paths.home, context.config.agentRoots);
@@ -1355,6 +1358,14 @@ function realDir(path: string): string {
 }
 
 /**
+ * The claimed paths that keep a temp entry out of `tmp`. A claim on a temp root itself is left out, because `tmp`
+ * judges the entries inside a root each on its own.
+ */
+function claimedTemp(claims: readonly Claim[], roots: readonly string[]): string[] {
+  return claims.map((claim) => claim.path).filter((path) => !roots.includes(path));
+}
+
+/**
  * The directories `tmp` judges entry by entry: the temp dir, Claude Code's temp dirs and agent scratch, each as written
  * and with its symlinks followed. A claim on one of them covers its entries, which `tmp` judges each on its own, because
  * the directory as a whole is never idle while any session works in it.
@@ -1434,11 +1445,10 @@ async function scanTmp(context: Context): Promise<Finding[]> {
     .flatMap((walk) => walk.entries)
     .filter((entry) => session(entry.path) || (claudes.includes(dirname(entry.path)) && !project(entry.path)));
   const isScratch = (entry: TmpEntry) => scratches.includes(dirname(entry.path));
-  const ledger = readLedger(context.paths);
   const roots = [...tempRoots(context.paths), ...flat, ...claudes];
   const holds = liveHolds(context.paths, context.now).map((hold) => hold.path);
   const kept = [
-    ...ledger.claims.map((claim) => claim.path).filter((path) => !roots.includes(path)),
+    ...claimedTemp(readLedger(context.paths).claims, roots),
     ...holds,
     ...context.config.agentRoots.map(expandHome(home)),
     context.paths.state,
@@ -3081,13 +3091,35 @@ function holdBlocker(hold: Hold): string {
   return `held by ${hold.actor} until ${hold.until}: ${hold.reason}. keeper release ${hold.path} ends it early`;
 }
 
+function heldBlockers(holds: readonly Hold[], finding: Finding): string[] {
+  return holds.filter((hold) => finding.paths.some((path) => overlaps(path, hold.path))).map(holdBlocker);
+}
+
 /** Holds are applied on every read, never stored, so a cached finding reflects a hold made or released since. */
 export function withHolds(context: Context, findings: readonly Finding[]): Finding[] {
   const holds = liveHolds(context.paths, context.now);
   return findings.map((finding) => {
-    const held = holds.filter((hold) => finding.paths.some((path) => overlaps(path, hold.path))).map(holdBlocker);
+    const held = heldBlockers(holds, finding);
     return held.length ? { ...finding, blockers: [...finding.blockers, ...held] } : finding;
   });
+}
+
+/**
+ * What the ledger now says against a finding scanned earlier: a hold on its paths, a claim that keeps a temp entry out
+ * of `tmp`, or the release of the claim that made a path agent output. Every ledger write takes the lock, so apply
+ * checks this under the lock it deletes under and sees each change made since its rescan.
+ */
+export function ledgerBlockers(context: Context, finding: Finding): string[] {
+  const { claims } = readLedger(context.paths);
+  const blockers = heldBlockers(liveHolds(context.paths, context.now), finding);
+  if (finding.category === "tmp") {
+    const claimed = claimedTemp(claims, tempRoots(context.paths)).flatMap((path) => [path, realDir(path)]);
+    if (finding.paths.some((path) => claimed.some((claim) => overlaps(claim, path))))
+      blockers.push("claimed since the scan, and a claim keeps a temp entry out of tmp");
+  }
+  if (finding.category === "agent" && !agentRoots(context, claims).includes(finding.paths[0] as string))
+    blockers.push("no longer agent output: its claim was released since the scan");
+  return blockers;
 }
 
 /**

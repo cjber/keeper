@@ -1,4 +1,15 @@
-import { appendFileSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  fstatSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { type Paths, writeAtomically } from "./system";
 
@@ -116,21 +127,32 @@ export function alive(pid: number | undefined): boolean {
 export const lockWaitMs = 5 * 60_000;
 const lockPollMs = 100;
 
-/** The pid in a lock file while that process lives, or undefined when the file is gone or its owner is dead. */
-function holder(file: string): number | undefined {
-  let owner: number;
+/** The pid a lock file names and the inode it has, read through one descriptor, or undefined when it is gone. */
+function readLock(file: string): { pid: number; ino: number } | undefined {
+  let fd: number;
   try {
-    owner = Number(readFileSync(file, "utf8"));
+    fd = openSync(file, "r");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  return alive(owner) ? owner : undefined;
+  try {
+    return { pid: Number(readFileSync(fd, "utf8")), ino: fstatSync(fd).ino };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The pid in a lock file while that process lives, or undefined when the file is gone or its owner is dead. */
+function holder(file: string): number | undefined {
+  const found = readLock(file);
+  return found && alive(found.pid) ? found.pid : undefined;
 }
 
 /**
  * Creates `file` holding this pid, or returns the live pid that holds it. The pid is written before the link, so a
- * reader never sees an empty file and takes it for a dead owner's. A file left by a dead process is taken over.
+ * reader never sees an empty file and takes it for a dead owner's. A file that vanishes between the failed link and
+ * the read was released, so the link is tried again; only a file proven to be a dead process's is replaced.
  */
 function take(file: string): number | undefined {
   const mine = `${file}.${process.pid}`;
@@ -143,12 +165,38 @@ function take(file: string): number | undefined {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
-      const owner = holder(file);
-      if (owner !== undefined) return owner;
-      rmSync(file, { force: true });
+      const found = readLock(file);
+      if (!found) continue;
+      if (alive(found.pid)) return found.pid;
+      const replaced = replaceDead(file, found.ino, mine);
+      if (replaced !== "again") return replaced;
     }
   } finally {
     rmSync(mine, { force: true });
+  }
+}
+
+/**
+ * Swaps `mine` in for `file` while `file` is still inode `ino` with a dead owner. Nothing else can change `file`
+ * while it is that inode: its owner is dead, a plain link fails on it, and replacing it takes `file.replace-<ino>`,
+ * which one process holds at a time. So the check under that token holds until the rename, which replaces `file` in
+ * one step and never leaves a gap another run could link into. Removing the file instead would let two runs that saw
+ * the same dead owner each delete the lock the other just took.
+ *
+ * Returns undefined once `mine` is in place, the pid of a live run replacing it instead, or "again" when `file` has
+ * changed since it was read.
+ */
+function replaceDead(file: string, ino: number, mine: string): number | undefined | "again" {
+  const token = `${file}.replace-${ino}`;
+  const replacing = take(token);
+  if (replacing !== undefined) return replacing;
+  try {
+    const found = readLock(file);
+    if (found?.ino !== ino || alive(found.pid)) return "again";
+    renameSync(mine, file);
+    return undefined;
+  } finally {
+    rmSync(token, { force: true });
   }
 }
 

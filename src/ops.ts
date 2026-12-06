@@ -22,12 +22,12 @@ import {
   defaultStaleDays,
   defaultTheme,
   dockerCacheHours,
+  ledgerBlockers,
   logKeepBytes,
   lowestPriority,
   scan,
   targetIds,
   tempRoots,
-  withHolds,
 } from "./scanners";
 import {
   defaultPaths,
@@ -572,7 +572,8 @@ async function execute(finding: Finding, ctx: Context, trail: Trail): Promise<{ 
  *
  * The rescan and the size walks run before any lock, because they can take minutes on a loaded machine and another
  * keeper run must not wait on them. Each finding then takes the lock for its own mutation alone, and re-checks under
- * it what another keeper run can change: a hold, and whether a concurrent apply already deleted its paths.
+ * it what another keeper run can change: holds and claims, and whether a concurrent apply already deleted its paths.
+ * The first wait for the lock that runs out stops the apply with a BusyError, after logging what it did.
  */
 export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
   const current = new Map(
@@ -609,6 +610,7 @@ export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
     if (eligible(finding) && plan.states?.[finding.id] === finding.state && finding.action === "delete")
       measured.set(finding.id, (await freedBytes(finding.paths)) ?? finding.bytes);
   const blocked = (finding: Finding) => `blocked now: ${finding.blockers.join("; ") || finding.action}`;
+  let busy: BusyError | undefined;
   for (const findingId of plan.findingIds) {
     const finding = current.get(findingId);
     if (!finding || !eligible(finding) || finding.state !== plan.states?.[findingId]) {
@@ -624,9 +626,9 @@ export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
     const { deleted } = trail;
     try {
       await withLock(ctx.paths, async () => {
-        // A hold is written under this lock, so one taken since the rescan is seen here.
-        const [held] = withHolds(ctx, [finding]);
-        if (held && !eligible(held)) return stale(findingId, blocked(held));
+        // Holds and claims are written under this lock, so one changed since the rescan is seen here.
+        const blockers = ledgerBlockers(ctx, finding);
+        if (blockers.length) return stale(findingId, blocked({ ...finding, blockers }));
         // A delete whose paths have all gone since the rescan, such as to a concurrent apply, is stale, not a success.
         if (finding.action === "delete" && finding.paths.length && !finding.paths.some(present))
           return stale(findingId, "gone since the plan");
@@ -639,6 +641,11 @@ export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
           outcome.deleted.push({ id: findingId, paths: deleted, bytes: freed, archive: trail.archive });
       });
     } catch (error) {
+      // The lock was never taken, so nothing was done to this finding, and every later one would wait as long again.
+      if (error instanceof BusyError) {
+        busy = error;
+        break;
+      }
       outcome.failed.push({ id: findingId, error: String(error) });
       if (deleted.length || trail.archive)
         outcome.deleted.push({ id: findingId, paths: deleted, bytes: 0, archive: trail.archive });
@@ -650,13 +657,19 @@ export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
   );
   // After the rescan, so a stale plan does not empty the trash it never applied anything beside. A run still holding
   // the lock leaves it to the next apply: the deletions above are logged either way.
-  const oldTrash = await withLock(ctx.paths, () => emptyOldTrashUnlocked(ctx.paths, ctx.config)).catch((error) => {
-    if (error instanceof BusyError) return undefined;
-    throw error;
-  });
+  const oldTrash = busy
+    ? undefined
+    : await withLock(ctx.paths, () => emptyOldTrashUnlocked(ctx.paths, ctx.config)).catch((error) => {
+        if (error instanceof BusyError) return undefined;
+        throw error;
+      });
   if (oldTrash) outcome.oldTrash = oldTrash;
   forget(ctx.paths, plan.categories);
-  audit(ctx.paths, "apply", { plan: plan.id, ...outcome });
+  audit(ctx.paths, "apply", { plan: plan.id, ...outcome, ...(busy && { busy: busy.message }) });
+  if (busy)
+    throw new BusyError(
+      `${busy.message}, so apply stopped after ${outcome.applied.length} of ${plan.findingIds.length} items. keeper log lists what it did`,
+    );
   return outcome;
 }
 

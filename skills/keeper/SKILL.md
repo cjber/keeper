@@ -30,7 +30,7 @@ Protect work and declare scratch as you go, because this is how keeper knows int
 - Leaving a worktree or directory you will return to: `keeper hold PATH --reason "why"`. A hold lasts 1 day at most; hold again the next day if the work continues.
 - Creating scratch outside a repo: `keeper claim PATH`. Under `~/.cache/agent-scratch` the path may not exist yet, so claim first, then clone or create it.
 - Set `KEEPER_ACTOR` to your session name so `keeper log` shows who did what.
-- Exit code 6 means another run holds the lock, so wait and retry.
+- Exit code 6 means another run held the lock for five minutes, so wait and retry. An `apply` that exits 6 may already have deleted some items; its error (`error.outcome` with `--json`) lists what it applied and deleted, and retrying the same plan skips those as stale. An apply whose only busy wait was for the old trash finishes normally and names the trash left in `oldTrashLeft`.
 
 When commands fail with `EDQUOT` or "No space left" on `/tmp`, run `keeper scan --category tmp`. On a tmpfs the inode count is often what ran out, so read each finding's `inodes` as well as `bytes`. One finding can hold thousands of paths that share a name pattern; plan it by id like any other.
 

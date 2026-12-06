@@ -16,6 +16,7 @@ import {
   updateLedger,
 } from "./ledger";
 import {
+  ApplyBusyError,
   applyPlan,
   bulkPlan,
   context,
@@ -25,6 +26,7 @@ import {
   freeBytes,
   loadConfig,
   type OldTrash,
+  type Outcome,
   pickById,
   readPlan,
 } from "./ops";
@@ -77,7 +79,7 @@ Sizes are uncompressed, so btrfs with compression frees less than they show. app
 restore, so the safety lives in what a plan may include: blockers, holds and proof.
 Worktrees are low risk only with proof: a merged PR with the same commit or the same changed files, every commit on the default branch, or a clean tree with every commit on a remote after 1 idle day.
 A worktree whose PR is over but which still holds uncommitted files or commits on no remote is archived to ~/.cache/keeper/archive (unpushed.bundle, uncommitted.patch, untracked.tgz, branch) and then deleted: low risk after 1 idle day when a merged PR holds its commits, medium after --stale-days when the PR was closed unmerged or merged without them. keeper auto deletes archives after archiveDays (30).
-Exit codes: 0 ok, 1 error, 2 usage, 3 needs --yes, 4 plan is entirely stale, 5 partly done: some ids skipped or some items not applied, so scan again, 6 another run holds the lock, so retry.
+Exit codes: 0 ok, 1 error, 2 usage, 3 needs --yes, 4 plan is entirely stale, 5 partly done: some ids skipped or some items not applied, so scan again, 6 another run held the lock for five minutes, so retry; an apply stopped this way reports what it did before the stop.
 Set KEEPER_ACTOR to name yourself in holds, claims and the log.
 Agents: npx skills add cjber/keeper installs the keeper skill, which says when to hold, plan and apply.
 A load finding appears only while the machine is oversubscribed, and renicing needs --max-risk medium.
@@ -281,6 +283,13 @@ export function health(schedule: string, last: AutoRun | undefined, result: stri
   return problems;
 }
 
+export function outcomeText(outcome: Outcome): string {
+  const removed = outcome.bytes > 0 ? `, ${size(outcome.bytes)} removed` : "";
+  const lowered = outcome.reniced > 0 ? `, ${count(outcome.reniced, "process", "processes")} deprioritised` : "";
+  const ended = outcome.stopped > 0 ? `, ${count(outcome.stopped, "process", "processes")} stopped` : "";
+  return `applied ${outcome.applied.length}, stale ${outcome.stale.length}, failed ${outcome.failed.length}${removed}${lowered}${ended}${outcome.stale.map((id) => `\nstale ${id}: ${outcome.staleReasons[id]}`).join("")}${outcome.failed.map(({ id, error }) => `\nfailed ${id}: ${error}`).join("")}${oldTrashText(outcome.oldTrash)}${outcome.oldTrashLeft ? `\nold trash left for the next run, ${outcome.oldTrashLeft}` : ""}`;
+}
+
 /** The one-time report on the trash an older keeper left, which apply deletes. */
 function oldTrashText(oldTrash: OldTrash | undefined): string {
   if (!oldTrash) return "";
@@ -307,7 +316,7 @@ async function auto(): Promise<{ value: { summary: string } & Record<string, unk
     ? await applyPlan(await createPlan(paths, ready, ctx.staleDays, ctx.appStaleDays), ctx)
     : undefined;
   // applyPlan deletes the trash an older keeper left, so with nothing to apply auto does it here.
-  const oldTrash = outcome ? outcome.oldTrash : await emptyOldTrash(paths);
+  const { oldTrash, oldTrashLeft } = outcome ?? (await emptyOldTrash(paths));
   const expired = await expireArchives(ctx);
   const waiting = report.findings.filter((finding) => eligible(finding) && finding.risk !== "low");
   // Copy-on-write filesystems release space when the transaction commits, so a reading after a deletion needs a sync.
@@ -316,7 +325,11 @@ async function auto(): Promise<{ value: { summary: string } & Record<string, unk
   const free = await freeBytes(paths.home);
   const waitingBytes = waiting.reduce((sum, finding) => sum + finding.bytes, 0);
   const gone = expired.length ? ` Deleted ${count(expired.length, "expired archive")}.` : "";
-  const old = oldTrash ? ` Deleted the old trash, ${size(oldTrash.bytes)}.` : "";
+  const old = oldTrash
+    ? ` Deleted the old trash, ${size(oldTrash.bytes)}.`
+    : oldTrashLeft
+      ? ` Old trash left for the next run, ${oldTrashLeft}.`
+      : "";
   const summary = `Removed ${size(outcome?.bytes ?? 0)}, ${size(free)} free. ${size(waitingBytes)} waits for approval. Sizes are uncompressed.${old}${gone}`;
   const low = free < ctx.config.warnFreeGb * 1024 ** 3;
   const warnings = report.warnings;
@@ -408,12 +421,9 @@ async function dispatch(
         outcome.failed.length > 0 ||
         Object.keys(outcome.oldTrash?.errors ?? {}).length > 0 ||
         (outcome.stale.length > 0 && outcome.applied.length > 0);
-      const removed = outcome.bytes > 0 ? `, ${size(outcome.bytes)} removed` : "";
-      const lowered = outcome.reniced > 0 ? `, ${count(outcome.reniced, "process", "processes")} deprioritised` : "";
-      const ended = outcome.stopped > 0 ? `, ${count(outcome.stopped, "process", "processes")} stopped` : "";
       return {
         value: { ...outcome, next: partial || outcome.applied.length === 0 ? "keeper scan" : "done" },
-        text: `applied ${outcome.applied.length}, stale ${outcome.stale.length}, failed ${outcome.failed.length}${removed}${lowered}${ended}${outcome.stale.map((id) => `\nstale ${id}: ${outcome.staleReasons[id]}`).join("")}${outcome.failed.map(({ id, error }) => `\nfailed ${id}: ${error}`).join("")}${oldTrashText(outcome.oldTrash)}`,
+        text: outcomeText(outcome),
         code: partial
           ? exit.partial
           : outcome.applied.length === 0 && outcome.stale.length > 0
@@ -425,7 +435,6 @@ async function dispatch(
       const [target] = rest;
       if (!target || !flags.reason) throw new UsageError("usage: keeper hold PATH --reason R [--days N]");
       const path = resolve(target);
-      if (!existsSync(path)) throw new UsageError(`${path} does not exist`);
       const length = (flags.days ?? 1) * 86_400_000;
       if (length > holdLimitMs)
         throw new UsageError("a hold lasts 1 day at most; hold again tomorrow if the work continues");
@@ -437,10 +446,11 @@ async function dispatch(
         actor: actor(),
         at: new Date(now).toISOString(),
       };
-      await updateLedger(paths, (ledger) => ({
-        ...ledger,
-        holds: [...ledger.holds.filter((item) => item.path !== path), hold],
-      }));
+      // Checked under the lock, because an apply that held it while this waited may have deleted the path.
+      await updateLedger(paths, (ledger) => {
+        if (!existsSync(path)) throw new UsageError(`${path} does not exist`);
+        return { ...ledger, holds: [...ledger.holds.filter((item) => item.path !== path), hold] };
+      });
       audit(paths, "hold", hold);
       return { value: hold, text: `held ${path} until ${hold.until}` };
     }
@@ -588,15 +598,34 @@ export async function runCli(args: readonly string[]): Promise<number | undefine
     console.log(json ? JSON.stringify(result.value) : (result.text ?? JSON.stringify(result.value)));
     return result.code ?? exit.ok;
   } catch (error) {
-    const usage = error instanceof UsageError;
-    const busy = error instanceof BusyError;
-    const message = error instanceof Error ? error.message : String(error);
-    const next = usage ? error.next : busy ? "retry once the other keeper run finishes" : "keeper status";
-    console.error(
-      json
-        ? JSON.stringify({ error: { code: usage ? "usage" : busy ? "busy" : "error", message, next } })
-        : `keeper: ${message}\nnext: ${next}`,
-    );
-    return usage ? exit.usage : busy ? exit.busy : exit.error;
+    const { report, code } = failure(error, json);
+    console.error(report);
+    return code;
   }
+}
+
+/** What an apply stopped busy did, which a retry no longer reports: each applied id and each path it deleted. */
+function stoppedText(outcome: Outcome): string {
+  return [
+    ...outcome.applied.map((id) => `\napplied ${id}`),
+    ...outcome.deleted.flatMap(({ paths }) => paths.map((path) => `\ndeleted ${path}`)),
+  ].join("");
+}
+
+/**
+ * The error report and exit code for a failed command. An apply stopped busy may already have deleted items, so its
+ * report carries the outcome: retrying the same plan skips what is gone as stale.
+ */
+export function failure(error: unknown, json: boolean): { report: string; code: number } {
+  const usage = error instanceof UsageError;
+  const busy = error instanceof BusyError;
+  const outcome = error instanceof ApplyBusyError ? error.outcome : undefined;
+  const message = error instanceof Error ? error.message : String(error);
+  const next = usage ? error.next : busy ? "retry once the other keeper run finishes" : "keeper status";
+  const report = json
+    ? JSON.stringify({
+        error: { code: usage ? "usage" : busy ? "busy" : "error", message, next, ...(outcome && { outcome }) },
+      })
+    : `keeper: ${message}${outcome ? `\n${outcomeText(outcome)}${stoppedText(outcome)}` : ""}\nnext: ${next}`;
+  return { report, code: usage ? exit.usage : busy ? exit.busy : exit.error };
 }

@@ -1,4 +1,5 @@
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { dlopen, FFIType, type Pointer, read } from "bun:ffi";
+import { appendFileSync, closeSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { type Paths, writeAtomically } from "./system";
 
@@ -109,27 +110,67 @@ export function alive(pid: number | undefined): boolean {
   }
 }
 
-/** One mutation at a time across every agent. A lock left by a dead process is taken over. */
-export async function withLock<T>(paths: Paths, work: () => Promise<T>): Promise<T> {
+/**
+ * How long a mutation waits for another run's. Each holder keeps the lock for one mutation, such as one finding's
+ * deletion, never for a scan, so the wait is that long only behind a stuck run.
+ */
+export const lockWaitMs = 5 * 60_000;
+const lockPollMs = 100;
+
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+const EWOULDBLOCK = 11;
+let libc: ReturnType<typeof openLibc> | undefined;
+
+function openLibc() {
+  return dlopen("libc.so.6", {
+    flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+    __errno_location: { args: [], returns: FFIType.ptr },
+  }).symbols;
+}
+
+/**
+ * Takes the kernel's exclusive `flock` on an open file without waiting, or returns false while another open file holds
+ * it. The kernel drops the lock when its holder exits, however it exits, so a dead run never needs clearing away.
+ */
+export function tryLock(fd: number): boolean {
+  libc ??= openLibc();
+  if (libc.flock(fd, LOCK_EX | LOCK_NB) === 0) return true;
+  const errno = read.i32(libc.__errno_location() as Pointer, 0);
+  if (errno === EWOULDBLOCK) return false;
+  throw new Error(`flock failed with errno ${errno}`);
+}
+
+/**
+ * One mutation at a time across every agent, under the kernel's lock on `lock`. A caller that finds it held waits up
+ * to `waitMs`. Every caller first takes `lock.next` and keeps it until it has the lock, so a run that takes the lock
+ * again right after releasing it queues behind a run already waiting and cannot starve it. The holder writes its pid
+ * into `lock`, for the busy message and for a delete hook to see.
+ */
+export async function withLock<T>(paths: Paths, work: () => Promise<T>, waitMs = lockWaitMs): Promise<T> {
   mkdirSync(paths.state, { recursive: true });
-  const lock = join(paths.state, "lock");
-  let fd: number;
+  const lockPath = join(paths.state, "lock");
+  const lock = openSync(lockPath, "a+");
   try {
-    fd = openSync(lock, "wx");
-  } catch (error) {
-    // Only an existing lock is read. Any other failure (EACCES, EROFS) is the real one: there is no lock to read.
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const owner = Number(readFileSync(lock, "utf8"));
-    if (alive(owner)) throw new BusyError(`another keeper run holds the lock (pid ${owner})`);
-    rmSync(lock, { force: true });
-    fd = openSync(lock, "wx");
-  }
-  writeSync(fd, String(process.pid));
-  closeSync(fd);
-  try {
+    const next = openSync(join(paths.state, "lock.next"), "a+");
+    try {
+      const deadline = Date.now() + waitMs;
+      let queued = false;
+      for (;;) {
+        queued ||= tryLock(next);
+        if (queued && tryLock(lock)) break;
+        if (Date.now() >= deadline)
+          throw new BusyError(`another keeper run holds the lock (pid ${readFileSync(lockPath, "utf8") || "unknown"})`);
+        await Bun.sleep(lockPollMs);
+      }
+    } finally {
+      closeSync(next);
+    }
+    ftruncateSync(lock);
+    writeSync(lock, String(process.pid));
     return await work();
   } finally {
-    rmSync(lock, { force: true });
+    closeSync(lock);
   }
 }
 

@@ -53,7 +53,9 @@ export const liveActions: Actions = {
         : "Nothing was changed",
       outcome.oldTrash
         ? `Deleted the old trash, ${size(outcome.oldTrash.bytes)}${Object.keys(outcome.oldTrash.errors).length ? `, ${count(Object.keys(outcome.oldTrash.errors).length, "transaction")} kept, see keeper log` : ""}`
-        : "",
+        : outcome.oldTrashLeft
+          ? `Old trash left for the next run, ${outcome.oldTrashLeft}`
+          : "",
       stale.length ? `Skipped ${stale.join(", ")}: changed since the scan, r rescans` : "",
       outcome.failed.length ? `${count(outcome.failed.length, "finding")} failed, see keeper log` : "",
     ]

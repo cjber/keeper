@@ -263,7 +263,7 @@ actually sampled to judge every unseen app against it. With no samples at all, a
 | 3 | Needs `--yes`, which needs someone's approval |
 | 4 | The whole plan is stale, so make a new one |
 | 5 | Partly done: `plan` skipped some ids, or `apply` left some items, so scan again |
-| 6 | Another run holds the lock, so retry |
+| 6 | Another run held the lock for five minutes, so retry. An `apply` stopped this way may already have deleted items: its error, `error.outcome` with `--json`, lists them, and retrying the plan skips them as stale. A wait that runs out only for an older keeper's trash, after every item, leaves that trash for the next run and exits as usual |
 
 Set `KEEPER_ACTOR` to name yourself in holds, claims and the log.
 

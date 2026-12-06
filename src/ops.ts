@@ -124,8 +124,10 @@ function outermostPaths(paths: readonly string[]): string[] {
 
 /**
  * Which file a path is, a dangling symlink included since `removeTree` deletes the link itself, or undefined when it is
- * gone. A file other than a directory also carries its size and mtime, so new contents count as a different file. A
- * directory carries only its device and inode, because deleting a finding nested in it changes its mtime.
+ * gone. The inode's birth time tells a path made again apart from the one judged, since filesystems such as ext4 hand
+ * a freed inode number straight to the next file. A file other than a directory also carries its size and mtime, so
+ * new contents count as a different file; a directory does not, because deleting a finding nested in it changes its
+ * mtime.
  */
 function identity(path: string): string | undefined {
   let stat: ReturnType<typeof lstatSync>;
@@ -135,7 +137,8 @@ function identity(path: string): string | undefined {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  return stat.isDirectory() ? `${stat.dev}:${stat.ino}` : `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  const inode = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+  return stat.isDirectory() ? inode : `${inode}:${stat.size}:${stat.mtimeMs}`;
 }
 
 /**

@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+- **Nightly cleanup under systemd is limited to two CPUs in total**, including its child processes. Run
+  `keeper timer install` again after upgrading to refresh an existing systemd schedule.
+
 ## [0.11.1] - 2026-12-06
 
 - **`apply` no longer fails busy while `keeper auto` runs.** Apply and auto scan and measure without the lock and take

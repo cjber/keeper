@@ -13,7 +13,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   replaced, and a path held or claimed since the scan, through a symlinked spelling too, is kept. A run that
   finds the lock held waits up to five minutes in turn instead of failing at once; apply stops at the first wait that
   runs out and exits 6, with what it applied and deleted before the stop in its error (`error.outcome` with
-  `--json`).
+  `--json`). A wait that runs out only for the trash an older keeper left, after every item is processed, does not
+  stop the apply: the trash is left for the next run and `oldTrashLeft` says why.
 - **The lock is the kernel's `flock`.** Two runs can no longer hold it at once, a run that dies releases it however it
   dies, and a lock file naming a pid another program now has blocks nothing.
 - **`keeper hold` refuses a path an apply deleted while the hold waited for the lock**, rather than holding nothing.

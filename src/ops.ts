@@ -338,6 +338,8 @@ export interface Outcome {
   stopped: number;
   /** The trash an older keeper kept, deleted by this run. */
   oldTrash?: OldTrash;
+  /** Why the trash an older keeper kept was left for the next run: the wait for the lock to empty it ran out. */
+  oldTrashLeft?: string;
 }
 
 /** Transcripts leave one directory per session behind. rmdir only ever removes an empty directory. */
@@ -581,6 +583,7 @@ async function execute(finding: Finding, ctx: Context, trail: Trail): Promise<{ 
  * keeper run must not wait on them. Each finding then takes the lock for its own mutation alone, and re-checks under
  * it what another keeper run can change: holds and claims, and whether its paths are still the ones the rescan judged.
  * The first wait for the lock that runs out stops the apply with an ApplyBusyError carrying what it did, also logged.
+ * Once every item is processed, a wait that runs out only leaves the old trash for the next run, noted in the outcome.
  */
 export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
   // Each path's identity, taken as soon as its category's rescan finishes, so a path deleted and made again since
@@ -680,7 +683,7 @@ export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
       if (oldTrash) outcome.oldTrash = oldTrash;
     } catch (error) {
       if (!(error instanceof BusyError)) throw error;
-      busy = error;
+      outcome.oldTrashLeft = `lock busy: ${error.message}`;
     }
   forget(ctx.paths, plan.categories);
   audit(ctx.paths, "apply", { plan: plan.id, ...outcome, ...(busy && { busy: busy.message }) });

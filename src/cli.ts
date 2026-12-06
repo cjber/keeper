@@ -283,11 +283,11 @@ export function health(schedule: string, last: AutoRun | undefined, result: stri
   return problems;
 }
 
-function outcomeText(outcome: Outcome): string {
+export function outcomeText(outcome: Outcome): string {
   const removed = outcome.bytes > 0 ? `, ${size(outcome.bytes)} removed` : "";
   const lowered = outcome.reniced > 0 ? `, ${count(outcome.reniced, "process", "processes")} deprioritised` : "";
   const ended = outcome.stopped > 0 ? `, ${count(outcome.stopped, "process", "processes")} stopped` : "";
-  return `applied ${outcome.applied.length}, stale ${outcome.stale.length}, failed ${outcome.failed.length}${removed}${lowered}${ended}${outcome.stale.map((id) => `\nstale ${id}: ${outcome.staleReasons[id]}`).join("")}${outcome.failed.map(({ id, error }) => `\nfailed ${id}: ${error}`).join("")}${oldTrashText(outcome.oldTrash)}`;
+  return `applied ${outcome.applied.length}, stale ${outcome.stale.length}, failed ${outcome.failed.length}${removed}${lowered}${ended}${outcome.stale.map((id) => `\nstale ${id}: ${outcome.staleReasons[id]}`).join("")}${outcome.failed.map(({ id, error }) => `\nfailed ${id}: ${error}`).join("")}${oldTrashText(outcome.oldTrash)}${outcome.oldTrashLeft ? `\nold trash left for the next run, ${outcome.oldTrashLeft}` : ""}`;
 }
 
 /** The one-time report on the trash an older keeper left, which apply deletes. */
@@ -325,7 +325,11 @@ async function auto(): Promise<{ value: { summary: string } & Record<string, unk
   const free = await freeBytes(paths.home);
   const waitingBytes = waiting.reduce((sum, finding) => sum + finding.bytes, 0);
   const gone = expired.length ? ` Deleted ${count(expired.length, "expired archive")}.` : "";
-  const old = oldTrash ? ` Deleted the old trash, ${size(oldTrash.bytes)}.` : "";
+  const old = oldTrash
+    ? ` Deleted the old trash, ${size(oldTrash.bytes)}.`
+    : outcome?.oldTrashLeft
+      ? ` Old trash left for the next run, ${outcome.oldTrashLeft}.`
+      : "";
   const summary = `Removed ${size(outcome?.bytes ?? 0)}, ${size(free)} free. ${size(waitingBytes)} waits for approval. Sizes are uncompressed.${old}${gone}`;
   const low = free < ctx.config.warnFreeGb * 1024 ** 3;
   const warnings = report.warnings;

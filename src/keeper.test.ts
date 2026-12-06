@@ -25,7 +25,7 @@ import { join } from "node:path";
 import * as archive from "./archive";
 import { expireArchives } from "./archive";
 import { cachedScan, categoriesOf, lastKnown } from "./cache";
-import { claimRefusal, exit, failure, health, runCli, schema } from "./cli";
+import { claimRefusal, exit, failure, health, outcomeText, runCli, schema } from "./cli";
 import { freshen } from "./freshen";
 import {
   actor,
@@ -47,6 +47,7 @@ import {
   createPlan,
   emptyOldTrash,
   loadConfig,
+  type Outcome,
   pickById,
   readPlan,
 } from "./ops";
@@ -1240,21 +1241,27 @@ test("apply on a machine with no old trash never waits for the lock for it", asy
   }
 });
 
-test("apply that waits out the lock to empty the old trash fails busy, carrying what it did", async () => {
+test("apply that waits out the lock only to empty the old trash finishes, leaving the trash and saying so", async () => {
   const plan = await stalePlan();
   oldTransaction("t1");
   const { done, release } = await waitingOnLock(() => applyPlan(plan, ctx));
   setSystemTime(new Date(Date.now() + lockWaitMs));
-  let stopped: unknown;
+  let finished: Outcome;
   try {
-    stopped = await done.catch((error) => error);
+    finished = await done;
   } finally {
     setSystemTime();
     release();
   }
-  expect(stopped).toBeInstanceOf(ApplyBusyError);
-  expect((stopped as ApplyBusyError).outcome).toMatchObject({ stale: plan.findingIds });
+  expect(finished.stale).toEqual(plan.findingIds);
+  expect(finished.oldTrash).toBeUndefined();
+  expect(finished.oldTrashLeft).toStartWith("lock busy: another keeper run holds the lock");
+  expect(outcomeText(finished)).toContain("\nold trash left for the next run, lock busy");
   expect(existsSync(ctx.paths.oldTrash)).toBe(true);
+  expect(readAudit(ctx.paths, 1)).toEqual([
+    expect.objectContaining({ event: "apply", oldTrashLeft: expect.any(String) }),
+  ]);
+  expect(readAudit(ctx.paths, 1)[0]).not.toHaveProperty("busy");
 });
 
 test("an apply stopped busy reports what it deleted before the stop, in text and JSON", () => {

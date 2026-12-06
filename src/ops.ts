@@ -122,15 +122,20 @@ function outermostPaths(paths: readonly string[]): string[] {
   );
 }
 
-/** Whether a path is on disk, a dangling symlink included, since `removeTree` deletes the link itself. */
-function present(path: string): boolean {
+/**
+ * Which file a path is, a dangling symlink included since `removeTree` deletes the link itself, or undefined when it is
+ * gone. A file other than a directory also carries its size and mtime, so new contents count as a different file. A
+ * directory carries only its device and inode, because deleting a finding nested in it changes its mtime.
+ */
+function identity(path: string): string | undefined {
+  let stat: ReturnType<typeof lstatSync>;
   try {
-    lstatSync(path);
-    return true;
+    stat = lstatSync(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
+  return stat.isDirectory() ? `${stat.dev}:${stat.ino}` : `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
 }
 
 /**
@@ -209,7 +214,9 @@ export async function createPlan(
   const findings = outermost(chosen);
   // A delete finding whose paths are on disk is costed by what deleting the planned set would free, not by its
   // batch-attributed size. A finding with nothing on disk keeps its measured size, as a package removal does.
-  const onDisk = findings.filter((finding) => finding.action === "delete" && finding.paths.some(present));
+  const onDisk = findings.filter(
+    (finding) => finding.action === "delete" && finding.paths.some((path) => identity(path) !== undefined),
+  );
   const onDiskIds = new Set(onDisk.map((finding) => finding.id));
   // A walk with no answer falls back to the scanned sizes of the findings it was costing.
   const walked = onDisk.length
@@ -572,10 +579,13 @@ async function execute(finding: Finding, ctx: Context, trail: Trail): Promise<{ 
  *
  * The rescan and the size walks run before any lock, because they can take minutes on a loaded machine and another
  * keeper run must not wait on them. Each finding then takes the lock for its own mutation alone, and re-checks under
- * it what another keeper run can change: holds and claims, and whether a concurrent apply already deleted its paths.
+ * it what another keeper run can change: holds and claims, and whether its paths are still the ones the rescan judged.
  * The first wait for the lock that runs out stops the apply with an ApplyBusyError carrying what it did, also logged.
  */
 export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
+  // Each path's identity, taken as soon as its category's rescan finishes, so a path deleted and made again since
+  // then is not mistaken for the one judged.
+  const seen = new Map<string, string | undefined>();
   const current = new Map(
     (
       await scan(
@@ -586,6 +596,9 @@ export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
           named: new Set(plan.findingIds),
         },
         plan.categories,
+        (_, findings) => {
+          for (const finding of findings ?? []) for (const path of finding.paths) seen.set(path, identity(path));
+        },
       )
     ).findings.map((finding) => [finding.id, finding]),
   );
@@ -626,10 +639,13 @@ export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
     const { deleted } = trail;
     try {
       await withLock(ctx.paths, async () => {
-        // A delete whose paths have all gone since the rescan, such as to a concurrent apply, is stale, not a success.
-        // Checked first, because a `~/.cache` entry that is gone no longer matches as agent output either.
-        if (finding.action === "delete" && finding.paths.length && !finding.paths.some(present))
-          return stale(findingId, "gone since the plan");
+        if (finding.action === "delete" && finding.paths.length) {
+          // Checked first, because a `~/.cache` entry that is gone no longer matches as agent output either.
+          const now = finding.paths.map(identity);
+          if (now.every((id) => id === undefined)) return stale(findingId, "gone since the plan");
+          if (now.some((id, index) => id !== undefined && id !== seen.get(finding.paths[index] as string)))
+            return stale(findingId, "replaced since the scan");
+        }
         // Holds and claims are written under this lock, so one changed since the rescan is seen here.
         const blockers = ledgerBlockers(ctx, finding);
         if (blockers.length) return stale(findingId, blocked({ ...finding, blockers }));
@@ -656,15 +672,16 @@ export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
     ctx.paths,
     outcome.deleted.flatMap((entry) => entry.paths),
   );
-  // After the rescan, so a stale plan does not empty the trash it never applied anything beside. A run still holding
-  // the lock leaves it to the next apply: the deletions above are logged either way.
-  const oldTrash = busy
-    ? undefined
-    : await withLock(ctx.paths, () => emptyOldTrashUnlocked(ctx.paths, ctx.config)).catch((error) => {
-        if (error instanceof BusyError) return undefined;
-        throw error;
-      });
-  if (oldTrash) outcome.oldTrash = oldTrash;
+  // After the rescan, so a stale plan does not empty the trash it never applied anything beside. Most machines have
+  // none, and they never wait for the lock for it.
+  if (!busy && existsSync(ctx.paths.oldTrash))
+    try {
+      const oldTrash = await withLock(ctx.paths, () => emptyOldTrashUnlocked(ctx.paths, ctx.config));
+      if (oldTrash) outcome.oldTrash = oldTrash;
+    } catch (error) {
+      if (!(error instanceof BusyError)) throw error;
+      busy = error;
+    }
   forget(ctx.paths, plan.categories);
   audit(ctx.paths, "apply", { plan: plan.id, ...outcome, ...(busy && { busy: busy.message }) });
   if (busy)

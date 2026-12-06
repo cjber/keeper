@@ -3091,8 +3091,17 @@ function holdBlocker(hold: Hold): string {
   return `held by ${hold.actor} until ${hold.until}: ${hold.reason}. keeper release ${hold.path} ends it early`;
 }
 
+/**
+ * The holds on a finding's paths, compared as written and with symlinks followed on both sides: `tmp` records real
+ * paths, and an agent may hold the same directory through a symlinked spelling such as its TMPDIR.
+ */
 function heldBlockers(holds: readonly Hold[], finding: Finding): string[] {
-  return holds.filter((hold) => finding.paths.some((path) => overlaps(path, hold.path))).map(holdBlocker);
+  if (!holds.length) return [];
+  const spellings = (path: string) => [path, realDir(path)];
+  const paths = finding.paths.flatMap(spellings);
+  return holds
+    .filter((hold) => spellings(hold.path).some((held) => paths.some((path) => overlaps(path, held))))
+    .map(holdBlocker);
 }
 
 /** Holds are applied on every read, never stored, so a cached finding reflects a hold made or released since. */

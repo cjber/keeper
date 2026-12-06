@@ -8,13 +8,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 - **`apply` no longer fails busy while `keeper auto` runs.** Apply and auto scan and measure without the lock and take
-  it for one finding's mutation at a time, rechecking holds, claims and whether the paths are still there under it, so
-  a finding a concurrent apply already deleted is skipped as gone and a path claimed since the scan is kept. A run that
+  it for one finding's mutation at a time, rechecking holds, claims and each path's identity under it, so a finding a
+  concurrent apply already deleted is skipped as gone, a path deleted and made again since the scan is kept as
+  replaced, and a path held or claimed since the scan, through a symlinked spelling too, is kept. A run that
   finds the lock held waits up to five minutes in turn instead of failing at once; apply stops at the first wait that
   runs out and exits 6, with what it applied and deleted before the stop in its error (`error.outcome` with
   `--json`).
-- **Two runs can no longer hold the lock at once.** A lock released between another run's failed take and its read is
-  taken again rather than deleted, and a dead run's lock is replaced in one step by a single run.
+- **The lock is the kernel's `flock`.** Two runs can no longer hold it at once, a run that dies releases it however it
+  dies, and a lock file naming a pid another program now has blocks nothing.
+- **`keeper hold` refuses a path an apply deleted while the hold waited for the lock**, rather than holding nothing.
 
 ## [0.11.0] - 2026-12-04
 

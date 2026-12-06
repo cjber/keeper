@@ -283,7 +283,6 @@ export function health(schedule: string, last: AutoRun | undefined, result: stri
   return problems;
 }
 
-/** The one-time report on the trash an older keeper left, which apply deletes. */
 function outcomeText(outcome: Outcome): string {
   const removed = outcome.bytes > 0 ? `, ${size(outcome.bytes)} removed` : "";
   const lowered = outcome.reniced > 0 ? `, ${count(outcome.reniced, "process", "processes")} deprioritised` : "";
@@ -291,6 +290,7 @@ function outcomeText(outcome: Outcome): string {
   return `applied ${outcome.applied.length}, stale ${outcome.stale.length}, failed ${outcome.failed.length}${removed}${lowered}${ended}${outcome.stale.map((id) => `\nstale ${id}: ${outcome.staleReasons[id]}`).join("")}${outcome.failed.map(({ id, error }) => `\nfailed ${id}: ${error}`).join("")}${oldTrashText(outcome.oldTrash)}`;
 }
 
+/** The one-time report on the trash an older keeper left, which apply deletes. */
 function oldTrashText(oldTrash: OldTrash | undefined): string {
   if (!oldTrash) return "";
   const kept = Object.entries(oldTrash.errors).map(([id, error]) => `\nkept old trash ${id}: ${error}`);
@@ -431,7 +431,6 @@ async function dispatch(
       const [target] = rest;
       if (!target || !flags.reason) throw new UsageError("usage: keeper hold PATH --reason R [--days N]");
       const path = resolve(target);
-      if (!existsSync(path)) throw new UsageError(`${path} does not exist`);
       const length = (flags.days ?? 1) * 86_400_000;
       if (length > holdLimitMs)
         throw new UsageError("a hold lasts 1 day at most; hold again tomorrow if the work continues");
@@ -443,10 +442,11 @@ async function dispatch(
         actor: actor(),
         at: new Date(now).toISOString(),
       };
-      await updateLedger(paths, (ledger) => ({
-        ...ledger,
-        holds: [...ledger.holds.filter((item) => item.path !== path), hold],
-      }));
+      // Checked under the lock, because an apply that held it while this waited may have deleted the path.
+      await updateLedger(paths, (ledger) => {
+        if (!existsSync(path)) throw new UsageError(`${path} does not exist`);
+        return { ...ledger, holds: [...ledger.holds.filter((item) => item.path !== path), hold] };
+      });
       audit(paths, "hold", hold);
       return { value: hold, text: `held ${path} until ${hold.until}` };
     }
@@ -600,6 +600,14 @@ export async function runCli(args: readonly string[]): Promise<number | undefine
   }
 }
 
+/** What an apply stopped busy did, which a retry no longer reports: each applied id and each path it deleted. */
+function stoppedText(outcome: Outcome): string {
+  return [
+    ...outcome.applied.map((id) => `\napplied ${id}`),
+    ...outcome.deleted.flatMap(({ paths }) => paths.map((path) => `\ndeleted ${path}`)),
+  ].join("");
+}
+
 /**
  * The error report and exit code for a failed command. An apply stopped busy may already have deleted items, so its
  * report carries the outcome: retrying the same plan skips what is gone as stale.
@@ -614,6 +622,6 @@ export function failure(error: unknown, json: boolean): { report: string; code: 
     ? JSON.stringify({
         error: { code: usage ? "usage" : busy ? "busy" : "error", message, next, ...(outcome && { outcome }) },
       })
-    : `keeper: ${message}${outcome ? `\n${outcomeText(outcome)}` : ""}\nnext: ${next}`;
+    : `keeper: ${message}${outcome ? `\n${outcomeText(outcome)}${stoppedText(outcome)}` : ""}\nnext: ${next}`;
   return { report, code: usage ? exit.usage : busy ? exit.busy : exit.error };
 }

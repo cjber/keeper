@@ -1,15 +1,5 @@
-import {
-  appendFileSync,
-  closeSync,
-  fstatSync,
-  linkSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { dlopen, FFIType, type Pointer, read } from "bun:ffi";
+import { appendFileSync, closeSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { type Paths, writeAtomically } from "./system";
 
@@ -122,109 +112,65 @@ export function alive(pid: number | undefined): boolean {
 
 /**
  * How long a mutation waits for another run's. Each holder keeps the lock for one mutation, such as one finding's
- * deletion, never for a scan, so the wait is that long only behind a stuck run or an older keeper.
+ * deletion, never for a scan, so the wait is that long only behind a stuck run.
  */
 export const lockWaitMs = 5 * 60_000;
 const lockPollMs = 100;
 
-/** The pid a lock file names and the inode it has, read through one descriptor, or undefined when it is gone. */
-function readLock(file: string): { pid: number; ino: number } | undefined {
-  let fd: number;
-  try {
-    fd = openSync(file, "r");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  try {
-    return { pid: Number(readFileSync(fd, "utf8")), ino: fstatSync(fd).ino };
-  } finally {
-    closeSync(fd);
-  }
-}
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+const EWOULDBLOCK = 11;
+let libc: ReturnType<typeof openLibc> | undefined;
 
-/** The pid in a lock file while that process lives, or undefined when the file is gone or its owner is dead. */
-function holder(file: string): number | undefined {
-  const found = readLock(file);
-  return found && alive(found.pid) ? found.pid : undefined;
+function openLibc() {
+  return dlopen("libc.so.6", {
+    flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+    __errno_location: { args: [], returns: FFIType.ptr },
+  }).symbols;
 }
 
 /**
- * Creates `file` holding this pid, or returns the live pid that holds it. The pid is written before the link, so a
- * reader never sees an empty file and takes it for a dead owner's. A file that vanishes between the failed link and
- * the read was released, so the link is tried again; only a file proven to be a dead process's is replaced.
+ * Takes the kernel's exclusive `flock` on an open file without waiting, or returns false while another open file holds
+ * it. The kernel drops the lock when its holder exits, however it exits, so a dead run never needs clearing away.
  */
-function take(file: string): number | undefined {
-  const mine = `${file}.${process.pid}`;
-  writeFileSync(mine, String(process.pid));
-  try {
-    for (;;) {
-      try {
-        linkSync(mine, file);
-        return undefined;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      }
-      const found = readLock(file);
-      if (!found) continue;
-      if (alive(found.pid)) return found.pid;
-      const replaced = replaceDead(file, found.ino, mine);
-      if (replaced !== "again") return replaced;
-    }
-  } finally {
-    rmSync(mine, { force: true });
-  }
+export function tryLock(fd: number): boolean {
+  libc ??= openLibc();
+  if (libc.flock(fd, LOCK_EX | LOCK_NB) === 0) return true;
+  const errno = read.i32(libc.__errno_location() as Pointer, 0);
+  if (errno === EWOULDBLOCK) return false;
+  throw new Error(`flock failed with errno ${errno}`);
 }
 
 /**
- * Swaps `mine` in for `file` while `file` is still inode `ino` with a dead owner. Nothing else can change `file`
- * while it is that inode: its owner is dead, a plain link fails on it, and replacing it takes `file.replace-<ino>`,
- * which one process holds at a time. So the check under that token holds until the rename, which replaces `file` in
- * one step and never leaves a gap another run could link into. Removing the file instead would let two runs that saw
- * the same dead owner each delete the lock the other just took.
- *
- * Returns undefined once `mine` is in place, the pid of a live run replacing it instead, or "again" when `file` has
- * changed since it was read.
- */
-function replaceDead(file: string, ino: number, mine: string): number | undefined | "again" {
-  const token = `${file}.replace-${ino}`;
-  const replacing = take(token);
-  if (replacing !== undefined) return replacing;
-  try {
-    const found = readLock(file);
-    if (found?.ino !== ino || alive(found.pid)) return "again";
-    renameSync(mine, file);
-    return undefined;
-  } finally {
-    rmSync(token, { force: true });
-  }
-}
-
-/**
- * One mutation at a time across every agent. A caller that finds the lock held waits up to `waitMs` for it, and the
- * first waiter queues in `lock.next`, so a run that takes the lock again right after releasing it cannot starve it.
+ * One mutation at a time across every agent, under the kernel's lock on `lock`. A caller that finds it held waits up
+ * to `waitMs`. Every caller first takes `lock.next` and keeps it until it has the lock, so a run that takes the lock
+ * again right after releasing it queues behind a run already waiting and cannot starve it. The holder writes its pid
+ * into `lock`, for the busy message and for a delete hook to see.
  */
 export async function withLock<T>(paths: Paths, work: () => Promise<T>, waitMs = lockWaitMs): Promise<T> {
   mkdirSync(paths.state, { recursive: true });
-  const lock = join(paths.state, "lock");
-  const next = join(paths.state, "lock.next");
-  const deadline = Date.now() + waitMs;
-  let queued = false;
+  const lockPath = join(paths.state, "lock");
+  const lock = openSync(lockPath, "a+");
   try {
-    for (;;) {
-      const owner = (queued ? undefined : holder(next)) ?? take(lock);
-      if (owner === undefined) break;
-      if (!queued) queued = take(next) === undefined;
-      if (Date.now() >= deadline) throw new BusyError(`another keeper run holds the lock (pid ${owner})`);
-      await Bun.sleep(lockPollMs);
+    const next = openSync(join(paths.state, "lock.next"), "a+");
+    try {
+      const deadline = Date.now() + waitMs;
+      let queued = false;
+      for (;;) {
+        queued ||= tryLock(next);
+        if (queued && tryLock(lock)) break;
+        if (Date.now() >= deadline)
+          throw new BusyError(`another keeper run holds the lock (pid ${readFileSync(lockPath, "utf8") || "unknown"})`);
+        await Bun.sleep(lockPollMs);
+      }
+    } finally {
+      closeSync(next);
     }
-  } finally {
-    if (queued) rmSync(next, { force: true });
-  }
-  try {
+    ftruncateSync(lock);
+    writeSync(lock, String(process.pid));
     return await work();
   } finally {
-    rmSync(lock, { force: true });
+    closeSync(lock);
   }
 }
 

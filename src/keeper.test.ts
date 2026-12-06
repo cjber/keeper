@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
-import * as fs from "node:fs";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   linkSync,
   lstatSync,
   lutimesSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -33,6 +34,7 @@ import {
   lockWaitMs,
   readAudit,
   readLedger,
+  tryLock,
   updateLedger,
   withLock,
   writeLedger,
@@ -423,7 +425,7 @@ test("apply: a path that disappears after the rescan is stale, not deleted", asy
   expect(existsSync(first)).toBe(false);
 });
 
-test("apply: a path that became a dangling symlink after the rescan is still deleted", async () => {
+test("apply: a path replaced by a dangling symlink after the rescan is not the one judged, so it stays", async () => {
   const first = await worktree("dangle-first");
   const second = await worktree("dangle-second");
   for (const [name, path] of [
@@ -433,7 +435,7 @@ test("apply: a path that became a dangling symlink after the rescan is still del
     age(path);
     age(join(home, `${name}-main/.git/worktrees/${name}/logs/HEAD`));
   }
-  // The link is still on disk, so the finding is not gone: removeTree deletes the link itself.
+  // The link is on disk, so the finding is not gone, but it is not what the rescan judged.
   const hook = join(home, "hook.sh");
   writeFileSync(
     hook,
@@ -445,9 +447,9 @@ test("apply: a path that became a dangling symlink after the rescan is still del
   const byPath = (path: string) => findings.find((finding) => finding.paths[0] === path) as Finding;
   const ordered = [byPath(first), byPath(second)];
   const outcome = await applyPlan(await createPlan(ctx.paths, ordered, 7), hooked);
-  expect(outcome.stale).toEqual([]);
-  expect(outcome.applied).toEqual(ordered.map((finding) => finding.id));
-  expect(() => lstatSync(second)).toThrow();
+  expect(outcome.applied).toEqual([ordered[0]?.id as string]);
+  expect(outcome.staleReasons[ordered[1]?.id as string]).toBe("replaced since the scan");
+  expect(lstatSync(second).isSymbolicLink()).toBe(true);
 });
 
 test("apply: a hold taken after the plan blocks the deletion", async () => {
@@ -974,38 +976,98 @@ test("an unwritable state directory reports the permission error, not a missing 
   }
 });
 
-test("a live lock makes a second mutation fail as busy, and a dead lock is taken over", async () => {
+/** Takes the lock file `name` as another keeper run would, through its own open file, until the release is called. */
+function holdLock(name = "lock"): () => void {
   mkdirSync(ctx.paths.state, { recursive: true });
-  writeFileSync(join(ctx.paths.state, "lock"), String(process.pid));
+  const fd = openSync(join(ctx.paths.state, name), "a+");
+  expect(tryLock(fd)).toBe(true);
+  return () => closeSync(fd);
+}
+
+/** Whether a run waits in line for the lock, which it does holding `lock.next`. */
+function queued(): boolean {
+  const fd = openSync(join(ctx.paths.state, "lock.next"), "a+");
+  try {
+    return !tryLock(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Holds the lock as another run, starts `work`, and returns once it waits in line for the lock. */
+async function waitingOnLock<T>(work: () => Promise<T>): Promise<{ done: Promise<T>; release: () => void }> {
+  const release = holdLock();
+  const done = work();
+  done.catch(() => undefined);
+  for (let i = 0; i < 200 && !queued(); i++) await Bun.sleep(25);
+  return { done, release };
+}
+
+test("a held lock makes a second mutation fail as busy, and its holder's exit frees it", async () => {
+  const release = holdLock();
   await expect(withLock(ctx.paths, async () => 1, 0)).rejects.toBeInstanceOf(BusyError);
-  expect(existsSync(join(ctx.paths.state, "lock.next"))).toBe(false);
-  writeFileSync(join(ctx.paths.state, "lock"), "999999999");
-  expect(await withLock(ctx.paths, async () => 1)).toBe(1);
-  expect(existsSync(join(ctx.paths.state, "lock"))).toBe(false);
+  expect(queued()).toBe(false);
+  release();
+  expect(await withLock(ctx.paths, async () => 1, 0)).toBe(1);
+  // A holder killed outright leaves its lock to the kernel to drop.
+  // The shell takes the lock on an inherited descriptor and becomes `sleep`, so one process holds it.
+  const killed = Bun.spawn(["sh", "-c", 'exec 9>>"$0" && flock 9 && exec sleep 60', join(ctx.paths.state, "lock")]);
+  try {
+    for (let i = 0; i < 200 && !(await withLock(ctx.paths, async () => false, 0).catch(() => true)); i++)
+      await Bun.sleep(25);
+  } finally {
+    killed.kill("SIGKILL");
+    await killed.exited;
+  }
+  expect(await withLock(ctx.paths, async () => 1, 0)).toBe(1);
+});
+
+test("lock files naming a live process that holds no lock block nothing, so a reused pid cannot wedge every run", async () => {
+  mkdirSync(ctx.paths.state, { recursive: true });
+  // The parent is a live process that is not a keeper run, as a dead waiter's pid reused by another program would be.
+  writeFileSync(join(ctx.paths.state, "lock"), String(process.ppid));
+  writeFileSync(join(ctx.paths.state, "lock.next"), String(process.ppid));
+  expect(await withLock(ctx.paths, async () => 1, 0)).toBe(1);
 });
 
 test("a hold waits for the lock, so it cannot land in the middle of an apply", async () => {
-  mkdirSync(ctx.paths.state, { recursive: true });
-  writeFileSync(join(ctx.paths.state, "lock"), String(process.pid));
+  const release = holdLock();
   const hold = { path: home, until: "2099-01-01T00:00:00Z", reason: "r", actor: "a" };
   const add = (ledger: Ledger) => ({ ...ledger, holds: [hold] });
   const waiting = updateLedger(ctx.paths, add);
   expect(readLedger(ctx.paths).holds).toEqual([]);
-  rmSync(join(ctx.paths.state, "lock"));
+  release();
   await waiting;
   expect(readLedger(ctx.paths).holds).toEqual([hold]);
 });
 
-test("a queued waiter goes before a run that finds the lock free, and a dead waiter is passed over", async () => {
-  mkdirSync(ctx.paths.state, { recursive: true });
-  const next = join(ctx.paths.state, "lock.next");
-  // The parent is another live process, standing in for a keeper run already waiting.
-  writeFileSync(next, String(process.ppid));
+test("keeper hold on a path an apply deleted while the hold waited for the lock fails and holds nothing", async () => {
+  const target = join(home, "work");
+  mkdirSync(target);
+  // The CLI reads its state directory from the environment.
+  ctx.paths.state = join(home, "keeper");
+  const before = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = home;
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { done, release } = await waitingOnLock(() => runCli(["hold", target, "--reason", "r", "--json"]));
+    rmSync(target, { recursive: true });
+    release();
+    expect(await done).toBe(exit.usage);
+    expect(String(errors.mock.calls[0]?.[0])).toContain("does not exist");
+  } finally {
+    errors.mockRestore();
+    if (before === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = before;
+  }
+  expect(readLedger(ctx.paths).holds).toEqual([]);
+});
+
+test("a queued waiter goes before a run that finds the lock free", async () => {
+  const release = holdLock("lock.next");
   await expect(withLock(ctx.paths, async () => 1, 0)).rejects.toBeInstanceOf(BusyError);
-  expect(readFileSync(next, "utf8")).toBe(String(process.ppid));
-  writeFileSync(next, "999999999");
+  release();
   expect(await withLock(ctx.paths, async () => 1, 0)).toBe(1);
-  expect(existsSync(join(ctx.paths.state, "lock"))).toBe(false);
 });
 
 test("apply scans without the lock, so another apply runs during its scan, and mutates only under the lock", async () => {
@@ -1042,28 +1104,57 @@ test("apply scans without the lock, so another apply runs during its scan, and m
   expect(outcome.applied).toEqual([sweep?.id as string]);
   expect(existsSync(path)).toBe(false);
   expect(readFileSync(lockSeen, "utf8")).toBe(String(process.pid));
-  expect(existsSync(join(ctx.paths.state, "lock"))).toBe(false);
+  expect(await withLock(ctx.paths, async () => 1, 0)).toBe(1);
 });
 
 test("apply waits for a mutation another run holds the lock for, then skips what that run deleted", async () => {
   const batch = join(home, "batch");
-  mkdirSync(batch);
-  writeFileSync(join(batch, "out"), "data");
-  age(batch);
+  staleDir(batch);
   const { findings } = await scan(ctx, ["agent"]);
   const plan = await createPlan(ctx.paths, findings, 7);
-  mkdirSync(ctx.paths.state, { recursive: true });
-  const lock = join(ctx.paths.state, "lock");
-  writeFileSync(lock, String(process.pid));
-  const applying = applyPlan(plan, ctx);
+  const { done, release } = await waitingOnLock(() => applyPlan(plan, ctx));
   // The other run deletes the same path while apply waits on its lock, then releases it.
-  for (let i = 0; i < 200 && !existsSync(join(ctx.paths.state, "lock.next")); i++) await Bun.sleep(25);
   expect(existsSync(batch)).toBe(true);
   rmSync(batch, { recursive: true });
-  rmSync(lock);
-  const outcome = await applying;
+  release();
+  const outcome = await done;
   expect(outcome.applied).toEqual([]);
   expect(outcome.staleReasons[findings[0]?.id as string]).toBe("gone since the plan");
+});
+
+test("a path deleted and made again while apply waited for the lock is not the one judged, so it stays", async () => {
+  const batch = join(home, "batch");
+  staleDir(batch);
+  const { findings } = await scan(ctx, ["agent"]);
+  const plan = await createPlan(ctx.paths, findings, 7);
+  const { done, release } = await waitingOnLock(() => applyPlan(plan, ctx));
+  rmSync(batch, { recursive: true });
+  staleDir(batch);
+  release();
+  const outcome = await done;
+  expect(outcome.applied).toEqual([]);
+  expect(outcome.staleReasons[findings[0]?.id as string]).toBe("replaced since the scan");
+  expect(existsSync(batch)).toBe(true);
+});
+
+test("a hold made through a symlinked TMPDIR after apply's rescan stops the tmp deletion under the lock", async () => {
+  const real = join(home, "real-tmp");
+  mkdirSync(real);
+  rmSync(ctx.paths.tmp, { recursive: true, force: true });
+  symlinkSync(real, ctx.paths.tmp);
+  const entry = join(real, "build-q8Zr2k");
+  staleDir(entry);
+  const finding = (await scan(ctx, ["tmp"])).findings.find((f) => f.paths.includes(entry));
+  expect(finding && eligible(finding)).toBe(true);
+  const plan = await createPlan(ctx.paths, [finding as Finding], 7);
+  const { done, release } = await waitingOnLock(() => applyPlan(plan, ctx));
+  const hold = { path: join(ctx.paths.tmp, "build-q8Zr2k"), until: "2099-01-01T00:00:00Z", reason: "r", actor: "a" };
+  writeLedger(ctx.paths, { holds: [{ ...hold, at: new Date().toISOString() }], claims: [] });
+  release();
+  const outcome = await done;
+  expect(outcome.applied).toEqual([]);
+  expect(outcome.staleReasons[finding?.id as string]).toContain("held by a");
+  expect(existsSync(entry)).toBe(true);
 });
 
 test("a ~/.cache agent entry another run deleted while apply waited is gone, not a released claim", async () => {
@@ -1080,80 +1171,6 @@ test("a ~/.cache agent entry another run deleted while apply waited is gone, not
   expect(outcome.applied).toEqual([]);
   expect(outcome.staleReasons[finding?.id as string]).toBe("gone since the plan");
 });
-
-/** Runs `around` the first time `path` is opened or read by name, wrapping that real call, as another process would. */
-async function racingFirstRead<T>(path: string, around: (real: () => unknown) => unknown, run: () => Promise<T>) {
-  let fired = false;
-  const wrap =
-    <F extends (...args: never[]) => unknown>(real: F) =>
-    (...args: Parameters<F>) => {
-      if (fired || args[0] !== path) return real(...args);
-      fired = true;
-      return around(() => real(...args));
-    };
-  const { openSync, readFileSync } = fs;
-  const spies = [
-    spyOn(fs, "openSync").mockImplementation(wrap(openSync) as typeof openSync),
-    spyOn(fs, "readFileSync").mockImplementation(wrap(readFileSync) as typeof readFileSync),
-  ];
-  try {
-    return await run();
-  } finally {
-    for (const spy of spies) spy.mockRestore();
-  }
-}
-
-test("a lock released and taken again between a failed link and the read is left to its new holder", async () => {
-  mkdirSync(ctx.paths.state, { recursive: true });
-  const lock = join(ctx.paths.state, "lock");
-  writeFileSync(lock, String(process.ppid));
-  const busy = racingFirstRead(
-    lock,
-    (real) => {
-      rmSync(lock);
-      try {
-        return real();
-      } finally {
-        // The parent is another live process, standing in for the run that took the lock in that moment.
-        writeFileSync(lock, String(process.ppid));
-      }
-    },
-    () => withLock(ctx.paths, async () => 1, 0),
-  );
-  await expect(busy).rejects.toBeInstanceOf(BusyError);
-  expect(readFileSync(lock, "utf8")).toBe(String(process.ppid));
-});
-
-test("a dead owner's lock another run has already replaced is left to that run", async () => {
-  mkdirSync(ctx.paths.state, { recursive: true });
-  const lock = join(ctx.paths.state, "lock");
-  writeFileSync(lock, "999999999");
-  const busy = racingFirstRead(
-    lock,
-    (real) => {
-      const read = real();
-      const theirs = join(ctx.paths.state, "theirs");
-      writeFileSync(theirs, String(process.ppid));
-      renameSync(theirs, lock);
-      return read;
-    },
-    () => withLock(ctx.paths, async () => 1, 0),
-  );
-  await expect(busy).rejects.toBeInstanceOf(BusyError);
-  expect(readFileSync(lock, "utf8")).toBe(String(process.ppid));
-  expect(readdirSync(ctx.paths.state).sort()).toEqual(["lock"]);
-});
-
-/** Holds the lock as this process, starts `work`, and returns once it waits in line for the lock. */
-async function waitingOnLock<T>(work: () => Promise<T>): Promise<{ done: Promise<T>; release: () => void }> {
-  mkdirSync(ctx.paths.state, { recursive: true });
-  const lock = join(ctx.paths.state, "lock");
-  writeFileSync(lock, String(process.pid));
-  const done = work();
-  done.catch(() => undefined);
-  for (let i = 0; i < 200 && !existsSync(join(ctx.paths.state, "lock.next")); i++) await Bun.sleep(25);
-  return { done, release: () => rmSync(lock) };
-}
 
 test("a claim made or released after apply's rescan is seen under the lock before the deletion", async () => {
   const temp = join(ctx.paths.tmp, "build-q8Zr2k");
@@ -1203,6 +1220,43 @@ test("apply stops at the first lock wait that runs out, logs it and fails busy",
   ]);
 });
 
+/** A plan for one agent output directory that is gone by the time it applies, so apply takes no lock for it. */
+async function stalePlan() {
+  const batch = join(home, "batch");
+  staleDir(batch);
+  const { findings } = await scan(ctx, ["agent"]);
+  const plan = await createPlan(ctx.paths, findings, 7);
+  rmSync(batch, { recursive: true });
+  return plan;
+}
+
+test("apply on a machine with no old trash never waits for the lock for it", async () => {
+  const plan = await stalePlan();
+  const release = holdLock();
+  try {
+    expect((await applyPlan(plan, ctx)).stale).toEqual(plan.findingIds);
+  } finally {
+    release();
+  }
+});
+
+test("apply that waits out the lock to empty the old trash fails busy, carrying what it did", async () => {
+  const plan = await stalePlan();
+  oldTransaction("t1");
+  const { done, release } = await waitingOnLock(() => applyPlan(plan, ctx));
+  setSystemTime(new Date(Date.now() + lockWaitMs));
+  let stopped: unknown;
+  try {
+    stopped = await done.catch((error) => error);
+  } finally {
+    setSystemTime();
+    release();
+  }
+  expect(stopped).toBeInstanceOf(ApplyBusyError);
+  expect((stopped as ApplyBusyError).outcome).toMatchObject({ stale: plan.findingIds });
+  expect(existsSync(ctx.paths.oldTrash)).toBe(true);
+});
+
 test("an apply stopped busy reports what it deleted before the stop, in text and JSON", () => {
   const outcome = {
     applied: ["agent:/h/a"],
@@ -1223,6 +1277,7 @@ test("an apply stopped busy reports what it deleted before the stop, in text and
   expect(JSON.parse(json.report).error).toMatchObject({ code: "busy", outcome });
   const text = failure(error, false);
   expect(text.report).toContain("applied 1, stale 0, failed 0, 2K removed");
+  expect(text.report).toContain("\napplied agent:/h/a\ndeleted /h/a\n");
   expect(failure(new BusyError("held"), true).report).not.toContain("outcome");
 });
 

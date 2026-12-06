@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-06
+
 - **`apply` no longer fails busy while `keeper auto` runs.** Apply and auto scan and measure without the lock and take
   it for one finding's mutation at a time, rechecking holds, claims and each path's identity under it, so a finding a
   concurrent apply already deleted is skipped as gone, a path deleted and made again since the scan is kept as

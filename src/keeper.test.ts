@@ -24,7 +24,7 @@ import { join } from "node:path";
 import * as archive from "./archive";
 import { expireArchives } from "./archive";
 import { cachedScan, categoriesOf, lastKnown } from "./cache";
-import { claimRefusal, health, runCli, schema } from "./cli";
+import { claimRefusal, exit, failure, health, runCli, schema } from "./cli";
 import { freshen } from "./freshen";
 import {
   actor,
@@ -37,7 +37,17 @@ import {
   withLock,
   writeLedger,
 } from "./ledger";
-import { applyPlan, bulkPlan, context, createPlan, emptyOldTrash, loadConfig, pickById, readPlan } from "./ops";
+import {
+  ApplyBusyError,
+  applyPlan,
+  bulkPlan,
+  context,
+  createPlan,
+  emptyOldTrash,
+  loadConfig,
+  pickById,
+  readPlan,
+} from "./ops";
 import {
   type Context,
   defaultConfig,
@@ -1056,6 +1066,21 @@ test("apply waits for a mutation another run holds the lock for, then skips what
   expect(outcome.staleReasons[findings[0]?.id as string]).toBe("gone since the plan");
 });
 
+test("a ~/.cache agent entry another run deleted while apply waited is gone, not a released claim", async () => {
+  const venv = join(home, ".cache/pr1-venv");
+  staleDir(venv);
+  const { findings } = await scan(ctx, ["agent"]);
+  const finding = findings.find((f) => f.paths.includes(venv));
+  expect(finding && eligible(finding)).toBe(true);
+  const plan = await createPlan(ctx.paths, [finding as Finding], 7);
+  const { done, release } = await waitingOnLock(() => applyPlan(plan, ctx));
+  rmSync(venv, { recursive: true });
+  release();
+  const outcome = await done;
+  expect(outcome.applied).toEqual([]);
+  expect(outcome.staleReasons[finding?.id as string]).toBe("gone since the plan");
+});
+
 /** Runs `around` the first time `path` is opened or read by name, wrapping that real call, as another process would. */
 async function racingFirstRead<T>(path: string, around: (real: () => unknown) => unknown, run: () => Promise<T>) {
   let fired = false;
@@ -1164,15 +1189,41 @@ test("apply stops at the first lock wait that runs out, logs it and fails busy",
   const plan = await createPlan(ctx.paths, findings, 7);
   const { done } = await waitingOnLock(() => applyPlan(plan, ctx));
   setSystemTime(new Date(Date.now() + lockWaitMs));
+  let stopped: unknown;
   try {
-    await expect(done).rejects.toBeInstanceOf(BusyError);
+    stopped = await done.catch((error) => error);
   } finally {
     setSystemTime();
   }
+  expect(stopped).toBeInstanceOf(ApplyBusyError);
+  expect((stopped as ApplyBusyError).outcome).toMatchObject({ applied: [], deleted: [] });
   expect(existsSync(batch) && existsSync(venv)).toBe(true);
   expect(readAudit(ctx.paths, 1)).toEqual([
     expect.objectContaining({ event: "apply", applied: [], busy: expect.any(String) }),
   ]);
+});
+
+test("an apply stopped busy reports what it deleted before the stop, in text and JSON", () => {
+  const outcome = {
+    applied: ["agent:/h/a"],
+    stale: [],
+    staleReasons: {},
+    failed: [],
+    bytes: 2048,
+    deleted: [{ id: "agent:/h/a", paths: ["/h/a"], bytes: 2048 }],
+    reniced: 0,
+    stopped: 0,
+  };
+  const error = new ApplyBusyError(
+    "another keeper run holds the lock (pid 1), so apply stopped after 1 of 2 items",
+    outcome,
+  );
+  const json = failure(error, true);
+  expect(json.code).toBe(exit.busy);
+  expect(JSON.parse(json.report).error).toMatchObject({ code: "busy", outcome });
+  const text = failure(error, false);
+  expect(text.report).toContain("applied 1, stale 0, failed 0, 2K removed");
+  expect(failure(new BusyError("held"), true).report).not.toContain("outcome");
 });
 
 /** A trash directory as an older keeper left it: one directory per transaction, each holding its manifest. */

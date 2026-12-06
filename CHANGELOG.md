@@ -11,7 +11,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   it for one finding's mutation at a time, rechecking holds, claims and whether the paths are still there under it, so
   a finding a concurrent apply already deleted is skipped as gone and a path claimed since the scan is kept. A run that
   finds the lock held waits up to five minutes in turn instead of failing at once; apply stops at the first wait that
-  runs out and exits 6.
+  runs out and exits 6, with what it applied and deleted before the stop in its error (`error.outcome` with
+  `--json`).
 - **Two runs can no longer hold the lock at once.** A lock released between another run's failed take and its read is
   taken again rather than deleted, and a dead run's lock is replaced in one step by a single run.
 

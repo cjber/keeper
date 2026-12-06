@@ -573,7 +573,7 @@ async function execute(finding: Finding, ctx: Context, trail: Trail): Promise<{ 
  * The rescan and the size walks run before any lock, because they can take minutes on a loaded machine and another
  * keeper run must not wait on them. Each finding then takes the lock for its own mutation alone, and re-checks under
  * it what another keeper run can change: holds and claims, and whether a concurrent apply already deleted its paths.
- * The first wait for the lock that runs out stops the apply with a BusyError, after logging what it did.
+ * The first wait for the lock that runs out stops the apply with an ApplyBusyError carrying what it did, also logged.
  */
 export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
   const current = new Map(
@@ -626,12 +626,13 @@ export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
     const { deleted } = trail;
     try {
       await withLock(ctx.paths, async () => {
+        // A delete whose paths have all gone since the rescan, such as to a concurrent apply, is stale, not a success.
+        // Checked first, because a `~/.cache` entry that is gone no longer matches as agent output either.
+        if (finding.action === "delete" && finding.paths.length && !finding.paths.some(present))
+          return stale(findingId, "gone since the plan");
         // Holds and claims are written under this lock, so one changed since the rescan is seen here.
         const blockers = ledgerBlockers(ctx, finding);
         if (blockers.length) return stale(findingId, blocked({ ...finding, blockers }));
-        // A delete whose paths have all gone since the rescan, such as to a concurrent apply, is stale, not a success.
-        if (finding.action === "delete" && finding.paths.length && !finding.paths.some(present))
-          return stale(findingId, "gone since the plan");
         const done = await execute(finding, ctx, trail);
         outcome.applied.push(findingId);
         outcome.bytes += freed;
@@ -667,10 +668,21 @@ export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
   forget(ctx.paths, plan.categories);
   audit(ctx.paths, "apply", { plan: plan.id, ...outcome, ...(busy && { busy: busy.message }) });
   if (busy)
-    throw new BusyError(
-      `${busy.message}, so apply stopped after ${outcome.applied.length} of ${plan.findingIds.length} items. keeper log lists what it did`,
+    throw new ApplyBusyError(
+      `${busy.message}, so apply stopped after ${outcome.applied.length} of ${plan.findingIds.length} items`,
+      outcome,
     );
   return outcome;
+}
+
+/** An apply stopped by a lock wait that ran out, carrying what it did before the stop: deletions are not undone. */
+export class ApplyBusyError extends BusyError {
+  constructor(
+    message: string,
+    readonly outcome: Outcome,
+  ) {
+    super(message);
+  }
 }
 
 /** Deletes the archives older than the configured days, and logs the ones it deleted. */

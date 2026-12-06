@@ -316,7 +316,7 @@ async function auto(): Promise<{ value: { summary: string } & Record<string, unk
     ? await applyPlan(await createPlan(paths, ready, ctx.staleDays, ctx.appStaleDays), ctx)
     : undefined;
   // applyPlan deletes the trash an older keeper left, so with nothing to apply auto does it here.
-  const oldTrash = outcome ? outcome.oldTrash : await emptyOldTrash(paths);
+  const { oldTrash, oldTrashLeft } = outcome ?? (await emptyOldTrash(paths));
   const expired = await expireArchives(ctx);
   const waiting = report.findings.filter((finding) => eligible(finding) && finding.risk !== "low");
   // Copy-on-write filesystems release space when the transaction commits, so a reading after a deletion needs a sync.
@@ -327,8 +327,8 @@ async function auto(): Promise<{ value: { summary: string } & Record<string, unk
   const gone = expired.length ? ` Deleted ${count(expired.length, "expired archive")}.` : "";
   const old = oldTrash
     ? ` Deleted the old trash, ${size(oldTrash.bytes)}.`
-    : outcome?.oldTrashLeft
-      ? ` Old trash left for the next run, ${outcome.oldTrashLeft}.`
+    : oldTrashLeft
+      ? ` Old trash left for the next run, ${oldTrashLeft}.`
       : "";
   const summary = `Removed ${size(outcome?.bytes ?? 0)}, ${size(free)} free. ${size(waitingBytes)} waits for approval. Sizes are uncompressed.${old}${gone}`;
   const low = free < ctx.config.warnFreeGb * 1024 ** 3;

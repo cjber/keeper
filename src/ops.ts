@@ -675,16 +675,8 @@ export async function applyPlan(plan: Plan, ctx: Context): Promise<Outcome> {
     ctx.paths,
     outcome.deleted.flatMap((entry) => entry.paths),
   );
-  // After the rescan, so a stale plan does not empty the trash it never applied anything beside. Most machines have
-  // none, and they never wait for the lock for it.
-  if (!busy && existsSync(ctx.paths.oldTrash))
-    try {
-      const oldTrash = await withLock(ctx.paths, () => emptyOldTrashUnlocked(ctx.paths, ctx.config));
-      if (oldTrash) outcome.oldTrash = oldTrash;
-    } catch (error) {
-      if (!(error instanceof BusyError)) throw error;
-      outcome.oldTrashLeft = `lock busy: ${error.message}`;
-    }
+  // After the rescan, so a stale plan does not empty the trash it never applied anything beside.
+  if (!busy) Object.assign(outcome, await emptyOldTrashIfFree(ctx.paths, ctx.config));
   forget(ctx.paths, plan.categories);
   audit(ctx.paths, "apply", { plan: plan.id, ...outcome, ...(busy && { busy: busy.message }) });
   if (busy)
@@ -733,12 +725,25 @@ export interface OldTrash {
  * of it, after measuring its size for the report. A worktree in it gets the delete hook, with its path in the trash,
  * and its git metadata and branch are dropped as for any deleted worktree.
  */
-export function emptyOldTrash(paths: Paths): Promise<OldTrash | undefined> {
-  return withLock(paths, async () => {
-    const result = await emptyOldTrashUnlocked(paths, loadConfig(paths));
-    if (result) audit(paths, "old-trash", result);
-    return result;
-  });
+export async function emptyOldTrash(paths: Paths): Promise<Pick<Outcome, "oldTrash" | "oldTrashLeft">> {
+  const result = await emptyOldTrashIfFree(paths, loadConfig(paths));
+  if (result.oldTrash) audit(paths, "old-trash", result.oldTrash);
+  return result;
+}
+
+/**
+ * Most machines have no old trash, and they never wait for the lock for it. A lock wait that runs out leaves the trash
+ * for the next run and says why, since what came before it finished.
+ */
+async function emptyOldTrashIfFree(paths: Paths, config: Config): Promise<Pick<Outcome, "oldTrash" | "oldTrashLeft">> {
+  if (!existsSync(paths.oldTrash)) return {};
+  try {
+    const oldTrash = await withLock(paths, () => emptyOldTrashUnlocked(paths, config));
+    return oldTrash ? { oldTrash } : {};
+  } catch (error) {
+    if (!(error instanceof BusyError)) throw error;
+    return { oldTrashLeft: `lock busy: ${error.message}` };
+  }
 }
 
 async function emptyOldTrashUnlocked(paths: Paths, config: Config): Promise<OldTrash | undefined> {

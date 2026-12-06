@@ -1264,6 +1264,22 @@ test("apply that waits out the lock only to empty the old trash finishes, leavin
   expect(readAudit(ctx.paths, 1)[0]).not.toHaveProperty("busy");
 });
 
+test("auto with nothing to apply leaves the old trash on a busy lock instead of failing", async () => {
+  oldTransaction("t1");
+  const { done, release } = await waitingOnLock(() => emptyOldTrash(ctx.paths));
+  setSystemTime(new Date(Date.now() + lockWaitMs));
+  let left: Awaited<ReturnType<typeof emptyOldTrash>>;
+  try {
+    left = await done;
+  } finally {
+    setSystemTime();
+    release();
+  }
+  expect(left.oldTrash).toBeUndefined();
+  expect(left.oldTrashLeft).toStartWith("lock busy: another keeper run holds the lock");
+  expect(existsSync(ctx.paths.oldTrash)).toBe(true);
+});
+
 test("an apply stopped busy reports what it deleted before the stop, in text and JSON", () => {
   const outcome = {
     applied: ["agent:/h/a"],
@@ -1322,12 +1338,12 @@ test("old trash with a filesystem mounted inside it is kept, and the rest is del
     ctx.paths.mountinfo,
     `22 1 0:21 / / rw - btrfs /dev/root rw\n90 22 0:50 / ${escaped} rw - ext4 /dev/sdb1 rw\n`,
   );
-  const result = await emptyOldTrash(ctx.paths);
-  expect(Object.keys(result?.errors ?? {})).toEqual(["1a2b3c4d"]);
+  const { oldTrash } = await emptyOldTrash(ctx.paths);
+  expect(Object.keys(oldTrash?.errors ?? {})).toEqual(["1a2b3c4d"]);
   expect(existsSync(join(mounted, "0/data dir/file"))).toBe(true);
   expect(existsSync(other)).toBe(false);
   writeFileSync(ctx.paths.mountinfo, "22 1 0:21 / / rw - btrfs /dev/root rw\n");
-  expect(await emptyOldTrash(ctx.paths)).toMatchObject({ transactions: 1, errors: {} });
+  expect((await emptyOldTrash(ctx.paths)).oldTrash).toMatchObject({ transactions: 1, errors: {} });
   expect(existsSync(ctx.paths.oldTrash)).toBe(false);
 });
 
@@ -1350,7 +1366,7 @@ test("deleting an old trashed worktree drops its branch only if it has not moved
   const movedMain = join(home, "moved-main");
   await git(movedMain, "commit", "-qm", "later", "--allow-empty");
   await git(movedMain, "update-ref", "refs/heads/b-moved", "HEAD");
-  expect(await emptyOldTrash(ctx.paths)).toMatchObject({ transactions: 2, errors: {} });
+  expect((await emptyOldTrash(ctx.paths)).oldTrash).toMatchObject({ transactions: 2, errors: {} });
   expect(await git(join(home, "gone-main"), "branch", "--list", "b-gone")).toBe("");
   expect(await git(movedMain, "branch", "--list", "b-moved")).toContain("b-moved");
   expect(existsSync(join(home, "gone-main/.git/worktrees/gone"))).toBe(false);

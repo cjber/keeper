@@ -257,6 +257,8 @@ export interface Context {
   named?: ReadonlySet<string>;
   /** Hears a problem that left a category incomplete without failing it. `scan` sets it per category. */
   warn?: (message: string) => void;
+  /** Latest worktree scan progress for a caller that displays it. */
+  worktreeProgress?: (message: string) => void;
   cores?: number;
   loadAverage?: number;
   /** Whether the kernel shares CPU between session autogroups. Absent means read /proc/sys/kernel/sched_autogroup_enabled. */
@@ -936,11 +938,21 @@ async function scanWorktrees(context: Context): Promise<Finding[]> {
       ? own
       : [...all, ...own.filter((pr) => !all.some((listedPr) => listedPr.number === pr.number))];
   };
-  // Walking a checkout is the costly part of a scan, and most worktrees are blocked, so only one that could be planned
-  // is measured. A blocked finding keeps 0 bytes, which reads as an unknown size.
+  let checked = 0;
+  const reportChecked = () => context.worktreeProgress?.(`checked ${checked}/${dirs.length} worktree checkouts`);
+  reportChecked();
   const checkouts = found(
-    await Promise.all(dirs.map((dir) => unlessGone(dir, () => inspectWorktree(dir, context, lookup)))),
+    await Promise.all(
+      dirs.map(async (dir) => {
+        const finding = await unlessGone(dir, () => inspectWorktree(dir, context, lookup));
+        checked++;
+        reportChecked();
+        return finding;
+      }),
+    ),
   );
+  // Measure only worktrees that could be planned. A blocked finding keeps 0 bytes, which reads as an unknown size.
+  context.worktreeProgress?.("measuring worktree sizes");
   const bytes = await sizes(
     checkouts.filter((finding) => !finding.blockers.length).flatMap((finding) => finding.paths),
   );

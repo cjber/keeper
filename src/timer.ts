@@ -25,6 +25,7 @@ Description=keeper: apply low-risk cleanup and report the rest
 [Service]
 Type=oneshot
 Nice=10
+CPUQuota=200%
 Environment=${quote(`PATH=${path}`)}
 ExecStart=${[...command, "auto"].map(quote).join(" ")}
 StandardOutput=append:${paths.state}/keeper.log

@@ -1505,6 +1505,12 @@ test("free space readings get their own hourly unit, apart from the nightly run"
   expect(all["keeper-sample.service"]).toContain('"/bin/keeper" "sample"');
 });
 
+test("nightly systemd cleanup has a two-CPU quota", () => {
+  const all = units(["/bin/keeper"], ctx.paths, "/usr/bin");
+  expect(all["keeper.service"]).toContain("\nCPUQuota=200%\n");
+  expect(all["keeper-sample.service"]).not.toContain("CPUQuota=");
+});
+
 test("the wizard refuses to open without a terminal", async () => {
   const child = Bun.spawn(["bun", join(import.meta.dir, "index.tsx")], {
     stdin: "ignore",

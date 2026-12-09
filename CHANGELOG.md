@@ -7,10 +7,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-09
+
 - **Nightly cleanup under systemd is limited to two CPUs in total**, including its child processes. Run
   `keeper timer install` again after upgrading to refresh an existing systemd schedule.
 - **Slow worktree plans report progress.** While Keeper checks worktree histories and sizes files, it reports progress
   on stderr. The plan result stays on stdout, including when using `--json`.
+- **Dependencies updated** to their latest compatible versions.
 
 ## [0.11.1] - 2026-12-06
 

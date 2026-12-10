@@ -46,9 +46,12 @@ afterEach(async () => {
 
 /** Whether tmux here puts panes in `tmux-spawn-*.scope` units, which is what the reaper looks at. */
 async function paneScopes(): Promise<boolean> {
-  const made = await pane("sleep 5");
+  // The scope must outlive its shell, as it does under a systemd user manager; a bare runner's does not.
+  const made = await pane("setsid sleep 5 >/dev/null 2>&1 & sleep 1");
+  await Bun.sleep(1500);
+  const left = made ? (attempt(() => readFileSync(`/sys/fs/cgroup${cgroups.at(-1)}/cgroup.procs`, "utf8")) ?? "") : "";
   await run(["tmux", "-L", socket, "kill-server"]);
-  return made !== undefined;
+  return left.trim() !== "";
 }
 
 /** Starts a pane running `script` in a real tmux server and returns the pane scope's cgroup name. */
@@ -99,21 +102,6 @@ live("a scope the pane left behind is reaped, and the proof is logged", async ()
   await Bun.sleep(1500); // the pane's shell exits after a second, leaving the sleeper reparented
   const only = scopeOf(scope as string);
   const dry = await reap(paths, config, { dryRun: true, scopes: only, docker: false });
-  const all = readProcesses();
-  console.log(
-    "DIAG",
-    JSON.stringify(
-      all
-        .filter((p) => only.test(p.cgroup))
-        .map((p) => [p.pid, p.ppid, p.comm, all.find((q) => q.pid === p.ppid)?.comm]),
-    ),
-    JSON.stringify(
-      all
-        .filter((p) => p.comm === "sleep" || p.comm.startsWith("tmux") || p.comm === "sh")
-        .map((p) => [p.pid, p.ppid, p.comm, p.cgroup]),
-    ),
-    scope,
-  );
   expect(reaped(dry)).toEqual([scope as string]);
   const pid = dry.reaped[0]?.pids[0] as number;
   expect(() => process.kill(pid, 0)).not.toThrow(); // a dry run kills nothing

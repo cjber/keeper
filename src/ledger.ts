@@ -11,6 +11,8 @@ export interface Hold {
   actor: string;
   /** When it was made. A hold written before this field existed lasts until its `until`. */
   at?: string;
+  /** A server the user asked to keep running: unlike any other hold it lasts until released, not one day. */
+  keepRunning?: boolean;
 }
 
 /** A hold protects a path for one day at most, so a hold left by a finished session lapses on its own. */
@@ -61,6 +63,7 @@ export function audit(paths: Paths, event: string, detail: object): void {
 
 /** When a hold ends: its `until`, or a day after it was made, whichever comes first. */
 export function holdEnd(hold: Hold): number {
+  if (hold.keepRunning) return Number.POSITIVE_INFINITY;
   const until = Date.parse(hold.until);
   return hold.at ? Math.min(until, Date.parse(hold.at) + holdLimitMs) : until;
 }
@@ -72,7 +75,7 @@ export function liveHolds(paths: Paths, now: number): Hold[] {
     if (end <= now) return [];
     if (!hold.at)
       console.warn(`keeper: no record of when the hold on ${hold.path} was made, so it lasts until ${hold.until}`);
-    return [{ ...hold, until: new Date(end).toISOString() }];
+    return [hold.keepRunning ? hold : { ...hold, until: new Date(end).toISOString() }];
   });
 }
 

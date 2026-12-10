@@ -3,7 +3,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { holdEnd, liveHolds, readAudit, writeLedger } from "./ledger";
-import { paneScope, type ReapReport, reap } from "./reap";
+import { paneScope, type ReapReport, readProcesses, reap } from "./reap";
 import { type Config, defaultConfig } from "./scanners";
 import { defaultPaths, type Paths, run } from "./system";
 import { units } from "./timer";
@@ -99,6 +99,16 @@ live("a scope the pane left behind is reaped, and the proof is logged", async ()
   await Bun.sleep(1500); // the pane's shell exits after a second, leaving the sleeper reparented
   const only = scopeOf(scope as string);
   const dry = await reap(paths, config, { dryRun: true, scopes: only, docker: false });
+  const all = readProcesses();
+  console.log(
+    "DIAG",
+    JSON.stringify(
+      all
+        .filter((p) => only.test(p.cgroup))
+        .map((p) => [p.pid, p.ppid, p.comm, all.find((q) => q.pid === p.ppid)?.comm]),
+    ),
+    JSON.stringify(all.filter((p) => p.pid === 1 || p.comm.startsWith("tmux")).map((p) => [p.pid, p.comm])),
+  );
   expect(reaped(dry)).toEqual([scope as string]);
   const pid = dry.reaped[0]?.pids[0] as number;
   expect(() => process.kill(pid, 0)).not.toThrow(); // a dry run kills nothing

@@ -136,7 +136,7 @@ interface Verdict {
 /**
  * A pane scope is an orphan when the session that spawned it is provably gone: no member hangs from a tmux server (a
  * live pane), no member is an agent harness, and every member's parent is init, the user manager or another member,
- * which is what a process is left with once its pane or agent has died. Age is only the grace for a pane still closing.
+ * which is what a process is left with once its pane or agent has died. Age is only the grace for a scope whose every process is new; a loop that keeps respawning a child is judged by its oldest process.
  */
 function orphanScopes(
   procs: readonly Proc[],
@@ -164,20 +164,19 @@ function orphanScopes(
         !(member.ppid === 1 || pids.has(member.ppid) || byPid.get(member.ppid)?.comm === "systemd"),
     );
     if (live) continue;
-    const youngest = Math.min(...members.map((member) => member.age));
+    const oldest = Math.max(...members.map((member) => member.age));
     const hold = heldBy(
       holds,
       members.map((member) => member.cwd),
     );
     if (hold) verdict.spared.push({ kind: "scope", target: scope, reason: holdReason(hold) });
-    else if (youngest < config.reapGraceMinutes * 60)
+    else if (oldest < config.reapGraceMinutes * 60)
       verdict.spared.push({
         kind: "scope",
         target: scope,
-        reason: `its newest process is ${Math.round(youngest / 60)} min old, inside the ${config.reapGraceMinutes} min grace`,
+        reason: `its oldest process is ${Math.round(oldest / 60)} min old, inside the ${config.reapGraceMinutes} min grace`,
       });
     else {
-      const oldest = Math.max(...members.map((member) => member.age));
       const cwd = members.find((member) => member.cwd)?.cwd;
       const names = [...new Set(members.map((member) => member.name))].slice(0, 4).join(", ");
       verdict.reaped.push({

@@ -236,7 +236,7 @@ owner is provably gone:
 - **A compose stack** is stopped, never removed, when its working directory is under a worktree root or scratch root
   and no process of yours has its working directory in that tree. `docker start` brings it back with its volumes.
 
-Each is judged only once its newest process or container is `reapGraceMinutes` old, because a pane that has just
+Each is judged only once its oldest process (a stack: its newest container) is `reapGraceMinutes` old, because a pane that has just
 closed is still tearing its children down. A `keeper hold` on a directory a scope runs in, or on a stack's working
 directory, exempts it; hold a dev server you want to keep running. Every reap goes to `keeper log` with its proof and
 ends in a desktop notification. `keeper reap --dry-run` lists what it would do and what it spared. Install only the

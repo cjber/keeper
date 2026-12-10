@@ -165,7 +165,7 @@ export interface Config {
   /** Have `keeper auto` return primary checkouts to their default branch and fast-forward them. */
   freshen: boolean;
   /**
-   * `keeper reap` leaves a pane scope or compose stack alone until its newest process or container is this many minutes
+   * `keeper reap` leaves a pane scope or compose stack alone until its oldest process (a stack: newest container) is this many minutes
    * old: a pane that has just closed is still tearing its children down, and a stack just started may be mid-launch.
    */
   reapGraceMinutes: number;

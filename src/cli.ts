@@ -188,6 +188,7 @@ const options: Record<string, readonly string[]> = {
   scan: ["--category", "--stale-days", "--app-stale-days", "--cached"],
   plan: ["--category", "--max-risk", "--stale-days", "--app-stale-days"],
   apply: ["--yes"],
+  reap: ["--dry-run"],
   hold: ["--reason", "--days", "--keep-running"],
   history: ["--days"],
   auto: [],

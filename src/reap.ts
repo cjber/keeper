@@ -1,5 +1,5 @@
-import { lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
-import { basename } from "node:path";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { audit, type Hold, liveHolds } from "./ledger";
 import { stop } from "./ops";
 import type { Config } from "./scanners";
@@ -38,6 +38,8 @@ export interface Reaped {
   containers: string[];
   /** RAM and swap, in bytes, held by the processes. 0 for a compose stack. */
   memory: number;
+  /** For a compose stack: the checkout whose use keeps it running. */
+  tree?: string;
 }
 
 export interface Spared {
@@ -208,6 +210,7 @@ interface Container {
 
 /** Running compose containers with a working directory, from one `docker ps` and one `docker inspect`. */
 async function composeContainers(warnings: string[]): Promise<Container[]> {
+  if (!Bun.which("docker")) return [];
   const listed = await run(["docker", "ps", "-q"], undefined, dockerMs);
   if (listed.code !== 0) {
     warnings.push(`docker ps failed, so no compose stack was judged: ${listed.stderr}`);
@@ -237,6 +240,13 @@ async function composeContainers(warnings: string[]): Promise<Container[]> {
  * working directory in: nothing is using that tree any more, so nothing wants its containers. They are stopped, never
  * removed, so `docker start` brings them back with their volumes.
  */
+/** The checkout or scratch directory a compose file lives in: the nearest ancestor inside `root` holding a `.git`. */
+function treeRoot(workingDir: string, root: string): string {
+  for (let dir = workingDir; within(dir, root) && dir !== root; dir = dirname(dir))
+    if (existsSync(join(dir, ".git"))) return dir;
+  return workingDir;
+}
+
 function orphanStacks(
   containers: readonly Container[],
   roots: readonly string[],
@@ -256,14 +266,15 @@ function orphanStacks(
   for (const [key, members] of stacks) {
     const [project = "", workingDir = ""] = key.split("\0");
     const target = `compose ${project}`;
-    const user = busy.find((proc) => within(proc.cwd, workingDir));
-    const hold = holds.find((item) => within(workingDir, item.path) || within(item.path, workingDir));
+    const tree = treeRoot(workingDir, roots.find((root) => within(workingDir, root)) ?? workingDir);
+    const user = busy.find((proc) => within(proc.cwd, tree));
+    const hold = holds.find((item) => within(tree, item.path) || within(item.path, tree));
     const startedMinutes = (now - Math.max(...members.map((member) => member.startedAt))) / 60_000;
     if (user)
       verdict.spared.push({
         kind: "compose",
         target,
-        reason: `${user.name} (pid ${user.pid}) is working in ${workingDir}`,
+        reason: `${user.name} (pid ${user.pid}) is working in ${tree}`,
       });
     else if (hold) verdict.spared.push({ kind: "compose", target, reason: holdReason(hold) });
     else if (startedMinutes < graceMinutes)
@@ -277,10 +288,11 @@ function orphanStacks(
         kind: "compose",
         target,
         title: `${count(members.length, "container")} of compose project ${project}`,
-        proof: `compose project ${project} runs from ${workingDir}, a worktree or scratch path, and no process has its working directory in that tree`,
+        proof: `compose project ${project} runs from ${workingDir}, a worktree or scratch path, and no process has its working directory in ${tree}`,
         pids: [],
         containers: members.map((member) => member.id),
         memory: 0,
+        tree,
       });
   }
   return verdict;
@@ -319,8 +331,7 @@ export async function reap(paths: Paths, config: Config, options: ReapOptions): 
   const found = orphanScopes(procs, config, holds, scopes, heldMemory);
   const dead = new Set(found.reaped.flatMap((item) => item.pids));
   const cgroupOf = new Map(procs.map((proc) => [proc.pid, proc.cgroup]));
-  const caller = callerChain(new Map(procs.map((proc) => [proc.pid, proc])));
-  const busy = procs.filter((proc) => !dead.has(proc.pid) && !caller.has(proc.pid));
+  const busy = procs.filter((proc) => !dead.has(proc.pid));
   const stacks: Verdict =
     options.docker === false
       ? { reaped: [], spared: [] }
@@ -336,17 +347,20 @@ export async function reap(paths: Paths, config: Config, options: ReapOptions): 
   let reaped = [...found.reaped, ...stacks.reaped];
   if (!options.dryRun) {
     // Judged again right before stopping, so a pane that came back or a pid that was reused meanwhile is left alone.
-    const still = new Set(
-      orphanScopes(readProcesses(), config, holds, scopes, () => 0).reaped.map((item) => item.target),
-    );
+    const fresh = readProcesses();
+    const still = new Set(orphanScopes(fresh, config, holds, scopes, () => 0).reaped.map((item) => item.target));
+    const cgroupNow = new Map(fresh.map((proc) => [proc.pid, proc.cgroup]));
     const done: Reaped[] = [];
     for (const item of reaped) {
       let signals: Record<number, string> = {};
       if (item.kind === "scope") {
         const cgroup = cgroupOf.get(item.pids[0] ?? 0);
         if (!still.has(item.target) || !cgroup) continue;
-        signals = await stopScope(item, cgroup);
+        // A pid that left the scope and was reused elsewhere meanwhile is not the scope's to stop.
+        signals = await stopScope({ ...item, pids: item.pids.filter((pid) => cgroupNow.get(pid) === cgroup) }, cgroup);
       } else {
+        const user = fresh.find((proc) => item.tree && within(proc.cwd, item.tree));
+        if (user) continue;
         const stopped = await run(["docker", "stop", ...item.containers], undefined, dockerMs);
         if (stopped.code !== 0) {
           warnings.push(`docker stop failed for ${item.target}: ${stopped.stderr}`);

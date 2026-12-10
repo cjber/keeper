@@ -107,7 +107,12 @@ live("a scope the pane left behind is reaped, and the proof is logged", async ()
         .filter((p) => only.test(p.cgroup))
         .map((p) => [p.pid, p.ppid, p.comm, all.find((q) => q.pid === p.ppid)?.comm]),
     ),
-    JSON.stringify(all.filter((p) => p.pid === 1 || p.comm.startsWith("tmux")).map((p) => [p.pid, p.comm])),
+    JSON.stringify(
+      all
+        .filter((p) => p.comm === "sleep" || p.comm.startsWith("tmux") || p.comm === "sh")
+        .map((p) => [p.pid, p.ppid, p.comm, p.cgroup]),
+    ),
+    scope,
   );
   expect(reaped(dry)).toEqual([scope as string]);
   const pid = dry.reaped[0]?.pids[0] as number;

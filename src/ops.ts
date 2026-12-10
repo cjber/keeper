@@ -392,7 +392,7 @@ function running(pid: number): boolean {
 }
 
 /** SIGTERM, then SIGKILL after the grace period. A process that exits on its own meanwhile is not an error. */
-async function stop(pid: number): Promise<boolean> {
+export async function stop(pid: number): Promise<boolean> {
   if (!running(pid)) return false;
   for (const signal of ["SIGTERM", "SIGKILL"] as const) {
     try {

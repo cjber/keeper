@@ -164,6 +164,13 @@ export interface Config {
   archiveDays: number;
   /** Have `keeper auto` return primary checkouts to their default branch and fast-forward them. */
   freshen: boolean;
+  /**
+   * `keeper reap` leaves a pane scope or compose stack alone until its newest process or container is this many minutes
+   * old: a pane that has just closed is still tearing its children down, and a stack just started may be mid-launch.
+   */
+  reapGraceMinutes: number;
+  /** Program names that are agent sessions. A pane scope holding one is a live session, whatever its parent is. */
+  reapAgents: string[];
   /** Wizard colours. Empty keeps the terminal's own: reverse video for the cursor, dim for blocked rows. */
   theme: Theme;
 }
@@ -210,6 +217,8 @@ export const defaultConfig: Config = {
   deleteHook: "",
   archiveDays: 30,
   freshen: false,
+  reapGraceMinutes: 10,
+  reapAgents: ["claude", "codex", "opencode", "agy", "muse", "pi", "gemini", "kiln"],
   theme: defaultTheme,
 };
 

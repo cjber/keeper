@@ -6,6 +6,8 @@ const service = "keeper.service";
 const timer = "keeper.timer";
 const sampleService = "keeper-sample.service";
 const sampleTimer = "keeper-sample.timer";
+const reapService = "keeper-reap.service";
+const reapTimer = "keeper-reap.timer";
 const cronMark = "# keeper";
 
 /** systemd splits on whitespace and expands `%` and `$`, so every argument is quoted and escaped. */
@@ -70,30 +72,63 @@ RandomizedDelaySec=5min
 [Install]
 WantedBy=timers.target
 `,
+    // A /proc read and a docker query, so it runs often, at the lowest priority and with a hard CPU cap.
+    [reapService]: `[Unit]
+Description=keeper: stop what dead agent sessions left running
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=50%
+TimeoutStartSec=5min
+Environment=${quote(`PATH=${path}`)}
+ExecStart=${[...command, "reap"].map(quote).join(" ")}
+StandardOutput=append:${paths.state}/keeper.log
+StandardError=append:${paths.state}/keeper.log
+`,
+    [reapTimer]: `[Unit]
+Description=Ten-minute keeper reap
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target
+`,
   };
 }
 
-export async function installSystemd(paths: Paths): Promise<void> {
+export async function installSystemd(paths: Paths, reapOnly = false): Promise<void> {
   mkdirSync(paths.units, { recursive: true });
   mkdirSync(paths.state, { recursive: true });
-  for (const [name, text] of Object.entries(units(keeperCommand(), paths, process.env.PATH ?? "/usr/bin"))) {
+  const wanted = reapOnly
+    ? [reapService, reapTimer]
+    : [service, timer, sampleService, sampleTimer, reapService, reapTimer];
+  for (const [name, text] of Object.entries(units(keeperCommand(), paths, process.env.PATH ?? "/usr/bin")).filter(
+    ([name]) => wanted.includes(name),
+  )) {
     const target = join(paths.units, name);
     if (!existsSync(target) || readFileSync(target, "utf8") !== text) writeFileSync(target, text);
   }
   await systemctl("daemon-reload");
-  await systemctl("enable", "--now", timer, sampleTimer);
+  await systemctl("enable", "--now", ...(reapOnly ? [reapTimer] : [timer, sampleTimer, reapTimer]));
 }
 
-export async function installCron(): Promise<void> {
+export async function installCron(reapOnly = false): Promise<void> {
   const command = keeperCommand().join(" ");
   const current = (await run(["crontab", "-l"])).stdout;
-  const kept = current.split("\n").filter((entry) => entry && !entry.endsWith(cronMark));
-  await writeCrontab([...kept, `17 3 * * * ${command} auto ${cronMark}`, `7 * * * * ${command} sample ${cronMark}`]);
+  const replaced = (entry: string) => entry.endsWith(cronMark) && (!reapOnly || entry.endsWith(`reap ${cronMark}`));
+  const kept = current.split("\n").filter((entry) => entry && !replaced(entry));
+  const entries = [`*/10 * * * * ${command} reap ${cronMark}`];
+  if (!reapOnly) entries.push(`17 3 * * * ${command} auto ${cronMark}`, `7 * * * * ${command} sample ${cronMark}`);
+  await writeCrontab([...kept, ...entries]);
 }
 
 export async function removeSchedule(paths: Paths): Promise<void> {
-  await run(["systemctl", "--user", "disable", "--now", timer, sampleTimer]);
-  for (const name of [service, timer, sampleService, sampleTimer]) {
+  await run(["systemctl", "--user", "disable", "--now", timer, sampleTimer, reapTimer]);
+  for (const name of [service, timer, sampleService, sampleTimer, reapService, reapTimer]) {
     const target = join(paths.units, name);
     if (existsSync(target)) unlinkSync(target);
   }
@@ -122,7 +157,7 @@ export function scheduleFromResults(
   cron: { stdout: string },
 ): string {
   if (systemd.stdout === "enabled") return "systemd";
-  if (cron.stdout.includes(cronMark)) return "cron";
+  if (cron.stdout.includes(`auto ${cronMark}`)) return "cron";
   // A missing user bus is different from an installed schedule being absent. Keep the
   // command's diagnostic so status cannot claim that nothing will run.
   if (systemd.code !== 0 && systemd.stderr) return `unavailable: ${systemd.stderr}`;
@@ -133,6 +168,16 @@ export async function scheduleStatus(): Promise<string> {
   const systemd = await run(["systemctl", "--user", "is-enabled", timer]);
   const cron = await run(["crontab", "-l"]);
   return scheduleFromResults(systemd, cron);
+}
+
+/** Whether the ten-minute reaper is scheduled, which `keeper timer install reap` does without the nightly run. */
+export async function reapScheduleStatus(): Promise<string> {
+  const systemd = await run(["systemctl", "--user", "is-enabled", reapTimer]);
+  return systemd.stdout === "enabled"
+    ? "systemd"
+    : (await run(["crontab", "-l"])).stdout.includes(`reap ${cronMark}`)
+      ? "cron"
+      : "none";
 }
 
 async function systemctl(...args: string[]): Promise<void> {

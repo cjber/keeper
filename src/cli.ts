@@ -30,9 +30,17 @@ import {
   pickById,
   readPlan,
 } from "./ops";
+import { reap } from "./reap";
 import { defaultAppStaleDays, defaultStaleDays, primaryCheckouts, targetIds } from "./scanners";
 import { defaultPaths, limitChildren, run, scopedLocation, scratchRoots, waitFor } from "./system";
-import { installCron, installSystemd, lastServiceResult, removeSchedule, scheduleStatus } from "./timer";
+import {
+  installCron,
+  installSystemd,
+  lastServiceResult,
+  reapScheduleStatus,
+  removeSchedule,
+  scheduleStatus,
+} from "./timer";
 import {
   bulkEligible,
   type Category,
@@ -73,8 +81,11 @@ const help = `keeper keeps an Arch machine clean. Output is JSON when stdout is 
   keeper sample                  record free space now, as the hourly timer does
   keeper schema                  machine-readable description of this CLI
   keeper auto                    apply low-risk findings, notify
+  keeper reap [--dry-run]        stop what a dead pane or agent session left running, and compose stacks no process uses
   keeper --version               print the version
-  keeper timer install [--cron]  schedule keeper auto daily and keeper sample hourly
+  keeper timer install [reap] [--cron]
+                                 schedule keeper auto daily, keeper sample hourly and keeper reap every 10 minutes;
+                                 with reap, only the reaper
   keeper timer remove            remove the schedule
 
 Sizes are uncompressed, so btrfs with compression frees less than they show. apply deletes for good, with nothing to
@@ -97,6 +108,7 @@ interface Flags {
   yes: boolean;
   cron: boolean;
   cached: boolean;
+  dryRun: boolean;
   category?: Category[];
   maxRisk: Risk;
   staleDays: number;
@@ -123,6 +135,7 @@ function parse(args: readonly string[]): Flags {
     yes: false,
     cron: false,
     cached: false,
+    dryRun: false,
     maxRisk: "low",
     staleDays: defaultStaleDays,
     appStaleDays: defaultAppStaleDays,
@@ -139,6 +152,7 @@ function parse(args: readonly string[]): Flags {
     else if (arg === "--yes") flags.yes = true;
     else if (arg === "--cron") flags.cron = true;
     else if (arg === "--cached") flags.cached = true;
+    else if (arg === "--dry-run") flags.dryRun = true;
     else if (arg === "--category") {
       const category = value() as Category;
       if (!categories.includes(category)) throw new UsageError(`unknown category ${category}`);
@@ -544,12 +558,14 @@ async function dispatch(
         .at(-1);
       const holds = liveHolds(paths, Date.now());
       const schedule = await scheduleStatus();
+      const reaper = await reapScheduleStatus();
       const result = schedule === "systemd" ? await lastServiceResult() : undefined;
       const problems = health(schedule, lastRun, result, Date.now());
       const value = {
         version: packageJson.version,
         free: await freeBytes(paths.home),
         schedule,
+        reaper,
         healthy: problems.length === 0,
         problems,
         lastRun,
@@ -563,17 +579,32 @@ async function dispatch(
       const missing = value.missingTools.length ? `\nmissing: ${value.missingTools.join(", ")}` : "";
       return {
         value,
-        text: `${size(value.free)} free, schedule ${schedule}, ${count(holds.length, "hold")}${last}${verdict}${missing}\nnext: ${value.next}`,
+        text: `${size(value.free)} free, schedule ${schedule}, reaper ${reaper}, ${count(holds.length, "hold")}${last}${verdict}${missing}\nnext: ${value.next}`,
       };
     }
     case "auto": {
       const result = await auto();
       return { value: result.value, text: result.value.summary, code: result.code };
     }
+    case "reap": {
+      const ctx = context();
+      const report = await reap(ctx.paths, ctx.config, { dryRun: flags.dryRun });
+      const lines = [
+        ...report.reaped.map((item) => `${item.title}\n  ${item.proof}`),
+        ...report.spared.map((item) => `spared ${item.target}: ${item.reason}`),
+        ...report.warnings.map((warning) => `warning: ${warning}`),
+      ];
+      return {
+        value: report,
+        text: [report.summary, ...lines].join("\n"),
+        code: report.warnings.length ? exit.partial : exit.ok,
+      };
+    }
     case "timer": {
-      const [verb] = rest;
+      const [verb, only] = rest;
       if (verb === "install") {
-        await (flags.cron ? installCron() : installSystemd(paths));
+        if (only !== undefined && only !== "reap") throw new UsageError("usage: keeper timer install [reap] [--cron]");
+        await (flags.cron ? installCron(only === "reap") : installSystemd(paths, only === "reap"));
         return { value: { schedule: flags.cron ? "cron" : "systemd" }, text: "schedule installed" };
       }
       if (verb === "remove") {

@@ -224,6 +224,24 @@ keeper records free space whenever it scans or changes something, at most every 
 is installed. `keeper history` returns those readings with the applies and nightly runs, and the wizard draws
 them.
 
+## Reaping orphans
+
+`keeper reap` stops what an agent session left behind. It reads `/proc` and asks Docker about running containers, and
+it runs no git, network or disk walk, so a ten minute timer costs well under a second of CPU. It acts only when the
+owner is provably gone:
+
+- **A tmux pane scope** (`tmux-spawn-*.scope`) is reaped when no process in it hangs from a tmux server or is an
+  agent harness (`reapAgents`), and every process in it was reparented to init or the user manager. The scope's
+  processes get SIGTERM, then SIGKILL.
+- **A compose stack** is stopped, never removed, when its working directory is under a worktree root or scratch root
+  and no process of yours has its working directory in that tree. `docker start` brings it back with its volumes.
+
+Each is judged only once its newest process or container is `reapGraceMinutes` old, because a pane that has just
+closed is still tearing its children down. A `keeper hold` on a directory a scope runs in, or on a stack's working
+directory, exempts it; hold a dev server you want to keep running. Every reap goes to `keeper log` with its proof and
+ends in a desktop notification. `keeper reap --dry-run` lists what it would do and what it spared. Install only the
+reaper with `keeper timer install reap`.
+
 The `apps` category reads a last-seen ledger that `keeper sample` records hourly: which executables are running, folded
 to their owning package. Use is never judged from atime, and only packages with a `.desktop` launcher count as apps, so
 `git`, `ripgrep` or `docker` are never offered. The ledger keeps the last sample in each hour bucket, and coverage counts
@@ -252,7 +270,8 @@ actually sampled to judge every unseen app against it. With no samples at all, a
 | `keeper sample` | Records free space and which executables are running, as the hourly timer does |
 | `keeper schema` | Describes the CLI as JSON |
 | `keeper auto` | Scans only the categories it can act on, applies low-risk findings and notifies |
-| `keeper timer install` | Schedules `keeper auto` daily and `keeper sample` hourly with systemd, or `--cron` |
+| `keeper reap [--dry-run]` | Stops what a dead pane or agent session left running, and compose stacks no process uses |
+| `keeper timer install [reap]` | Schedules `keeper auto` daily, `keeper sample` hourly and `keeper reap` every 10 minutes with systemd, or `--cron`; `reap` installs only the reaper |
 | `keeper timer remove` | Removes the schedule |
 
 | Exit code | Meaning |
@@ -291,6 +310,10 @@ warnFreeGb = 20
 largeBytes = 524288000
 # Days keeper auto keeps the archive of a deleted worktree. Default: 30
 archiveDays = 30
+# Minutes keeper reap waits before judging a pane scope or compose stack, so a pane still closing is left alone. Default: 10
+reapGraceMinutes = 10
+# Program names that are agent sessions: a pane scope holding one is never reaped. Default: claude, codex, opencode, agy, muse, pi, gemini, kiln
+reapAgents = ["claude", "codex", "opencode", "agy", "muse", "pi", "gemini", "kiln"]
 # Run with a worktree's path right before keeper deletes it.
 deleteHook = "~/bin/drop-worktree-db"
 # Have keeper auto return main checkouts to the default branch and fast-forward them.

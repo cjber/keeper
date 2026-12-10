@@ -7,7 +7,7 @@ import { type Paths, run, scratchRoots } from "./system";
 import { count } from "./types";
 
 /** The unit a tmux server puts each pane's process tree in, and the only place `keeper reap` looks for process orphans. */
-const paneScope = /\/tmux-spawn-[^/]+\.scope$/;
+export const paneScope = /\/tmux-spawn-[^/]+\.scope$/;
 
 /** How long `docker` gets to list, inspect or stop, so a wedged daemon cannot hold the timer. */
 const dockerMs = 120_000;
@@ -286,16 +286,24 @@ function orphanStacks(
   return verdict;
 }
 
-/** SIGTERM every member, then SIGKILL stragglers, re-reading the scope's own cgroup so a respawning loop cannot outlive it. */
-async function stopScope(item: Reaped, cgroup: string): Promise<number> {
-  const stopped = (await Promise.all(item.pids.map(stop))).filter(Boolean).length;
+/**
+ * SIGTERM every member, then SIGKILL what ignores it, re-reading the scope's own cgroup so a respawning loop cannot
+ * outlive it. Returns the signal that ended each pid.
+ */
+async function stopScope(item: Reaped, cgroup: string): Promise<Record<number, string>> {
+  const signals: Record<number, string> = {};
+  const end = async (pid: number) => {
+    const signal = await stop(pid);
+    if (signal && signals[pid] !== "SIGKILL") signals[pid] = signal;
+  };
+  await Promise.all(item.pids.map(end));
   const procsFile = `/sys/fs/cgroup${cgroup}/cgroup.procs`;
   for (let round = 0; round < killRounds; round++) {
     const left = (attempt(() => readFileSync(procsFile, "utf8")) ?? "").split("\n").filter(Boolean).map(Number);
     if (!left.length) break;
-    await Promise.all(left.map(stop));
+    await Promise.all(left.map(end));
   }
-  return stopped;
+  return signals;
 }
 
 /**
@@ -333,10 +341,11 @@ export async function reap(paths: Paths, config: Config, options: ReapOptions): 
     );
     const done: Reaped[] = [];
     for (const item of reaped) {
+      let signals: Record<number, string> = {};
       if (item.kind === "scope") {
         const cgroup = cgroupOf.get(item.pids[0] ?? 0);
         if (!still.has(item.target) || !cgroup) continue;
-        await stopScope(item, cgroup);
+        signals = await stopScope(item, cgroup);
       } else {
         const stopped = await run(["docker", "stop", ...item.containers], undefined, dockerMs);
         if (stopped.code !== 0) {
@@ -351,6 +360,7 @@ export async function reap(paths: Paths, config: Config, options: ReapOptions): 
         containers: item.containers,
         memory: item.memory,
         proof: item.proof,
+        signals,
       });
       done.push(item);
     }

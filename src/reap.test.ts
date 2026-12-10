@@ -2,8 +2,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { readAudit, writeLedger } from "./ledger";
-import { type ReapReport, reap } from "./reap";
+import { holdEnd, liveHolds, readAudit, writeLedger } from "./ledger";
+import { paneScope, type ReapReport, reap } from "./reap";
 import { type Config, defaultConfig } from "./scanners";
 import { defaultPaths, type Paths, run } from "./system";
 import { units } from "./timer";
@@ -248,4 +248,46 @@ test("the reaper has its own ten minute timer and a service capped to half a CPU
   expect(all["keeper-reap.timer"]).toContain("OnUnitActiveSec=10min");
   expect(all["keeper-reap.service"]).toContain('"/bin/keeper" "reap"');
   expect(all["keeper-reap.service"]).toContain("\nCPUQuota=50%\n");
+});
+
+live(
+  "a process that ignores SIGTERM is killed after the grace, and the log names the signal",
+  async () => {
+    const scope = await pane(`setsid sh -c 'trap "" TERM; while :; do sleep 1; done' >/dev/null 2>&1 & sleep 1`);
+    expect(scope).toBeDefined();
+    await Bun.sleep(1500);
+    const report = await reap(paths, config, { dryRun: false, scopes: scopeOf(scope as string), docker: false });
+    expect(reaped(report)).toEqual([scope as string]);
+    const entry = readAudit(paths, 5).at(-1) as { signals: Record<string, string> };
+    expect(Object.values(entry.signals)).toContain("SIGKILL");
+    const pid = report.reaped[0]?.pids[0] as number;
+    expect(await waitGone(pid)).toBe("gone");
+  },
+  20_000,
+);
+
+test("a keep-running hold outlives the one day limit and exempts a scope", () => {
+  const at = new Date(Date.now() - 30 * 86_400_000).toISOString();
+  writeLedger(paths, {
+    holds: [
+      { path: home, until: "9999-12-31T00:00:00.000Z", reason: "demo server", actor: "a", at, keepRunning: true },
+      { path: join(home, "x"), until: "9999-12-31T00:00:00.000Z", reason: "plain", actor: "a", at },
+    ],
+    claims: [],
+  });
+  expect(liveHolds(paths, Date.now()).map((hold) => hold.reason)).toEqual(["demo server"]);
+  expect(holdEnd({ path: home, until: "", reason: "", actor: "", keepRunning: true })).toBe(Number.POSITIVE_INFINITY);
+});
+
+test("the session bus is a user-manager service, so it can never be a pane scope", async () => {
+  expect(paneScope.test("/user.slice/user-1000.slice/user@1000.service/session.slice/dbus-broker.service")).toBe(false);
+  // The real bus on this machine, when there is one, is read from /proc rather than assumed.
+  const broker = (await run(["pgrep", "-u", String(process.getuid?.()), "-x", "dbus-broker"])).stdout.split("\n")[0];
+  if (broker) {
+    const cgroup = readFileSync(`/proc/${broker}/cgroup`, "utf8").trim().split(":")[2] ?? "";
+    expect(paneScope.test(cgroup)).toBe(false);
+  }
+  // And a real run on the default scopes only ever names pane scopes.
+  const report = await reap(paths, config, { dryRun: true, docker: false });
+  for (const item of report.reaped) expect(item.target).toMatch(/^tmux-spawn-.*\.scope$/);
 });

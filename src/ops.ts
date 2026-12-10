@@ -391,19 +391,22 @@ function running(pid: number): boolean {
   }
 }
 
-/** SIGTERM, then SIGKILL after the grace period. A process that exits on its own meanwhile is not an error. */
-export async function stop(pid: number): Promise<boolean> {
-  if (!running(pid)) return false;
+/**
+ * SIGTERM, then SIGKILL after the grace period. Returns the signal that ended it, or undefined when it was already
+ * gone. A process that exits on its own meanwhile is not an error.
+ */
+export async function stop(pid: number): Promise<"SIGTERM" | "SIGKILL" | undefined> {
+  if (!running(pid)) return undefined;
   for (const signal of ["SIGTERM", "SIGKILL"] as const) {
     try {
       process.kill(pid, signal);
     } catch {
-      return true; // it exited between the check and the signal
+      return signal; // it exited between the check and the signal
     }
     for (const deadline = Date.now() + stopGraceMs; Date.now() < deadline; await Bun.sleep(100))
-      if (!running(pid)) return true;
+      if (!running(pid)) return signal;
   }
-  return !running(pid);
+  return undefined;
 }
 
 /** Sanitised, because a hook's stderr ends up in JSON output and the log. */

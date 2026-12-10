@@ -71,8 +71,9 @@ const help = `keeper keeps an Arch machine clean. Output is JSON when stdout is 
   keeper plan [ID|PATH...] [--category C] [--max-risk low|medium] [--stale-days N] [--app-stale-days N]
                                  save a plan of eligible findings; apps and personal files need their id or path
   keeper apply PLAN --yes        rescan, then apply what is unchanged; removals are deleted at once, for good
-  keeper hold PATH --reason R [--days N]
-                                 protect a path you will return to (1 day at most; --days N shortens it)
+  keeper hold PATH --reason R [--days N | --keep-running]
+                                 protect a path you will return to (1 day at most; --days N shortens it; --keep-running lasts until
+                                 released and also keeps keeper reap from stopping a server running there)
   keeper claim PATH              declare your own scratch (may not exist yet) as disposable once stale
   keeper release PATH            drop your hold or claim on a path
   keeper status                  holds, schedule, last run and what needs attention
@@ -115,6 +116,7 @@ interface Flags {
   appStaleDays: number;
   days?: number;
   reason?: string;
+  keepRunning: boolean;
 }
 
 /** A mistake in how keeper was called. `next` is the command that gets the caller unstuck. */
@@ -136,6 +138,7 @@ function parse(args: readonly string[]): Flags {
     cron: false,
     cached: false,
     dryRun: false,
+    keepRunning: false,
     maxRisk: "low",
     staleDays: defaultStaleDays,
     appStaleDays: defaultAppStaleDays,
@@ -169,7 +172,8 @@ function parse(args: readonly string[]): Flags {
       flags.appStaleDays = Number(value());
       if (!Number.isFinite(flags.appStaleDays) || flags.appStaleDays < 0)
         throw new UsageError("--app-stale-days must be a number of days, 0 or more");
-    } else if (arg === "--days") {
+    } else if (arg === "--keep-running") flags.keepRunning = true;
+    else if (arg === "--days") {
       flags.days = Number(value());
       if (!Number.isFinite(flags.days) || flags.days <= 0) throw new UsageError("--days must be positive");
     } else if (arg === "--reason") flags.reason = value();
@@ -184,7 +188,7 @@ const options: Record<string, readonly string[]> = {
   scan: ["--category", "--stale-days", "--app-stale-days", "--cached"],
   plan: ["--category", "--max-risk", "--stale-days", "--app-stale-days"],
   apply: ["--yes"],
-  hold: ["--reason", "--days"],
+  hold: ["--reason", "--days", "--keep-running"],
   history: ["--days"],
   auto: [],
   timer: ["--cron"],
@@ -466,18 +470,22 @@ async function dispatch(
     }
     case "hold": {
       const [target] = rest;
-      if (!target || !flags.reason) throw new UsageError("usage: keeper hold PATH --reason R [--days N]");
+      if (!target || !flags.reason)
+        throw new UsageError("usage: keeper hold PATH --reason R [--days N | --keep-running]");
       const path = resolve(target);
+      if (flags.keepRunning && flags.days !== undefined)
+        throw new UsageError("--keep-running lasts until released, so it takes no --days");
       const length = (flags.days ?? 1) * 86_400_000;
-      if (length > holdLimitMs)
+      if (!flags.keepRunning && length > holdLimitMs)
         throw new UsageError("a hold lasts 1 day at most; hold again tomorrow if the work continues");
       const now = Date.now();
       const hold: Hold = {
         path,
-        until: new Date(now + length).toISOString(),
+        until: flags.keepRunning ? "9999-12-31T00:00:00.000Z" : new Date(now + length).toISOString(),
         reason: flags.reason,
         actor: actor(),
         at: new Date(now).toISOString(),
+        ...(flags.keepRunning ? { keepRunning: true } : {}),
       };
       // Checked under the lock, because an apply that held it while this waited may have deleted the path.
       await updateLedger(paths, (ledger) => {
@@ -485,7 +493,10 @@ async function dispatch(
         return { ...ledger, holds: [...ledger.holds.filter((item) => item.path !== path), hold] };
       });
       audit(paths, "hold", hold);
-      return { value: hold, text: `held ${path} until ${hold.until}` };
+      return {
+        value: hold,
+        text: flags.keepRunning ? `${path} is held until released` : `held ${path} until ${hold.until}`,
+      };
     }
     case "claim": {
       const [target] = rest;
@@ -574,12 +585,13 @@ async function dispatch(
         missingTools: optionalTools.filter((tool) => !Bun.which(tool)),
         next: schedule === "none" ? "keeper timer install" : problems.length ? "keeper log" : "keeper scan",
       };
+      const kept = holds.filter((hold) => hold.keepRunning).map((hold) => hold.path);
       const last = lastRun ? `\nlast run ${lastRun.at}: ${lastRun.summary}` : "";
       const verdict = problems.length ? `\nunhealthy: ${problems.join("; ")}` : "\nhealthy";
       const missing = value.missingTools.length ? `\nmissing: ${value.missingTools.join(", ")}` : "";
       return {
         value,
-        text: `${size(value.free)} free, schedule ${schedule}, reaper ${reaper}, ${count(holds.length, "hold")}${last}${verdict}${missing}\nnext: ${value.next}`,
+        text: `${size(value.free)} free, schedule ${schedule}, reaper ${reaper}, ${count(holds.length, "hold")}${kept.length ? ` (keep-running: ${kept.join(", ")})` : ""}${last}${verdict}${missing}\nnext: ${value.next}`,
       };
     }
     case "auto": {

@@ -10,7 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **`keeper reap` stops what dead agent sessions leave running.** It stops tmux pane scopes whose pane and agent are
   gone and compose stacks in worktrees that no process uses, without removing any container. It reads only `/proc`
   and Docker, logs each stop with its proof and notifies. `--dry-run` lists what it would do, and a `keeper hold`
-  exempts a server you keep. `keeper timer install reap` schedules it every 10 minutes without the nightly run.
+  exempts a server you keep: `keeper hold PATH --reason R --keep-running` lasts until released and shows in
+  `keeper status`. A process that ignores SIGTERM is killed after 5 s, and the log says which signal ended it. `keeper timer install reap` schedules it every 10 minutes without the nightly run.
 - **`keeper scan --category load` and `--category memory` answer quickly on a struggling machine.** They no longer
   read the audit log, look up holds or take a free space reading.
 - **The ledger drops expired holds whenever it is written**, so it stays as small as the holds in force.

@@ -15,8 +15,9 @@ import { cachedScan, categoriesOf, forget, forgetUnder } from "./cache";
 import { freeChart, spaceBars, waits } from "./charts";
 import { readEvents, readSamples, sample } from "./history";
 import { audit, updateLedger, writeLedger } from "./ledger";
-import { type Context, defaultConfig } from "./scanners";
+import { type Context, defaultConfig, withHolds } from "./scanners";
 import { defaultPaths } from "./system";
+import type { Finding } from "./types";
 
 let home: string;
 let ctx: Context;
@@ -40,6 +41,26 @@ beforeEach(() => {
 });
 
 afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+test("findings with no paths, such as load and memory, take holds without reading the ledger", () => {
+  mkdirSync(ctx.paths.state, { recursive: true });
+  writeFileSync(join(ctx.paths.state, "ledger.json"), "not json");
+  const finding: Finding = {
+    id: "load:1",
+    state: "s",
+    category: "load",
+    risk: "high",
+    action: "report",
+    title: "busy",
+    paths: [],
+    packages: [],
+    bytes: 0,
+    reason: "r",
+    blockers: [],
+  };
+  expect(withHolds(ctx, [finding])).toEqual([finding]);
+  expect(() => withHolds(ctx, [{ ...finding, paths: [home] }])).toThrow();
+});
 
 test("a recent category is reused until its max age, a full rescan or a forget", async () => {
   const first = await cachedScan(ctx, { only: ["agent"] });

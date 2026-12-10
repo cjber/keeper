@@ -25,6 +25,7 @@ Description=keeper: apply low-risk cleanup and report the rest
 [Service]
 Type=oneshot
 Nice=10
+IOSchedulingClass=idle
 CPUQuota=200%
 Environment=${quote(`PATH=${path}`)}
 ExecStart=${[...command, "auto"].map(quote).join(" ")}
@@ -56,6 +57,7 @@ Description=keeper: record free space for keeper history
 [Service]
 Type=oneshot
 Nice=19
+IOSchedulingClass=idle
 ExecStart=${[...command, "sample"].map(quote).join(" ")}
 `,
     [sampleTimer]: `[Unit]

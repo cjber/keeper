@@ -23,6 +23,17 @@ export const categories = [
 ] as const;
 export type Category = (typeof categories)[number];
 
+/** Load and memory describe the running machine, not the disk, and their findings are never applied unattended. */
+export const momentCategories: readonly Category[] = ["load", "memory"];
+
+/** Apps and personal files: every finding they produce carries `explicit`, so only an explicit id selects it. */
+export const personalCategories: readonly Category[] = ["apps", "large", "downloads", "screenshots", "duplicates"];
+
+/** What `keeper auto` scans: only the categories whose findings a plan with no ids could take. */
+export const unattendedCategories: readonly Category[] = categories.filter(
+  (category) => !momentCategories.includes(category) && !personalCategories.includes(category),
+);
+
 export const risks = ["low", "medium", "high"] as const;
 export type Risk = (typeof risks)[number];
 

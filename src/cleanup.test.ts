@@ -13,7 +13,7 @@ import {
   scan,
 } from "./scanners";
 import { defaultPaths, sizes } from "./system";
-import { bulkEligible, eligible } from "./types";
+import { bulkEligible, eligible, personalCategories } from "./types";
 import { coveredDays, readUsage, recordUsage, type UsageLedger } from "./usage";
 
 let home: string;
@@ -203,6 +203,24 @@ test("large: stale files are offered, while recent, hidden, repo and download fi
   expect(findings.map((finding) => finding.paths[0])).toEqual([stale]);
   expect(findings[0]).toMatchObject({ risk: "medium", action: "delete", explicit: true });
   expect(findings[0] && bulkEligible(findings[0])).toBe(false);
+});
+
+test("every personal file finding carries explicit, so keeper auto loses nothing by not scanning them", async () => {
+  bigFile(join(home, "videos", "old.mkv"), 2048);
+  bigFile(join(home, "Downloads", "old.tar.gz"), 1);
+  bigFile(join(home, "Downloads", "video.crdownload"), 1);
+  bigFile(join(home, "Pictures", "Screenshots", "Screenshot.png"), 1);
+  for (const folder of ["Documents", "Music"]) {
+    mkdirSync(join(home, folder), { recursive: true });
+    writeFileSync(join(home, folder, "report.pdf"), "same content");
+    age(join(home, folder, "report.pdf"));
+  }
+  // Apps needs the installed package list, so its findings are checked against fixtures in the apps tests.
+  const files = personalCategories.filter((category) => category !== "apps");
+  const lowered = { ...ctx, config: { ...ctx.config, largeBytes: 1024 } };
+  const { findings } = await scan(lowered, files);
+  expect([...new Set(findings.map((finding) => finding.category))].sort()).toEqual([...files].sort());
+  expect(findings.filter((finding) => finding.explicit !== true || bulkEligible(finding))).toEqual([]);
 });
 
 test("large: game, Wine, Steam, GOG, Heroic, flatpak and VM trees are never offered", async () => {

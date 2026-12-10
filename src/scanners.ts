@@ -2969,7 +2969,7 @@ function abandonedFindings(context: Context, processes: readonly ProcessInfo[]):
   const me = process.getuid?.() ?? -1;
   const asking = callers(processes);
   const byPid = new Map(processes.map((proc) => [proc.pid, proc]));
-  const holds = liveHolds(context.paths, context.now);
+  let holds: Hold[] | undefined;
   const window = abandonedHours * 3600;
   return processes.flatMap((sampled) => {
     const name = commandName(sampled.command);
@@ -2991,6 +2991,7 @@ function abandonedFindings(context: Context, processes: readonly ProcessInfo[]):
           ? `it has written nothing but its own output for ${abandonedHours} hours`
           : undefined;
     if (!evidence) return [];
+    holds ??= liveHolds(context.paths, context.now);
     const blockers = holds
       .filter((hold) =>
         [proc.cwd, script].some((path) => path && (path === hold.path || path.startsWith(`${hold.path}/`))),
@@ -3107,21 +3108,34 @@ function holdBlocker(hold: Hold): string {
  * The holds on a finding's paths, compared as written and with symlinks followed on both sides: `tmp` records real
  * paths, and an agent may hold the same directory through a symlinked spelling such as its TMPDIR.
  */
-function heldBlockers(holds: readonly Hold[], finding: Finding): string[] {
-  if (!holds.length) return [];
-  const spellings = (path: string) => [path, realDir(path)];
-  const paths = finding.paths.flatMap(spellings);
-  return holds
-    .filter((hold) => spellings(hold.path).some((held) => paths.some((path) => overlaps(path, held))))
-    .map(holdBlocker);
+function heldBlockers(held: readonly HeldPaths[], finding: Finding): string[] {
+  if (!held.length || !finding.paths.length) return [];
+  const paths = finding.paths.flatMap((path) => [path, realDir(path)]);
+  return held
+    .filter(({ spellings }) => spellings.some((spelling) => paths.some((path) => overlaps(path, spelling))))
+    .map(({ hold }) => holdBlocker(hold));
 }
 
-/** Holds are applied on every read, never stored, so a cached finding reflects a hold made or released since. */
+interface HeldPaths {
+  hold: Hold;
+  spellings: string[];
+}
+
+/** The live holds, each with its path as written and with symlinks followed, resolved once for every finding. */
+function heldPaths(context: Context): HeldPaths[] {
+  return liveHolds(context.paths, context.now).map((hold) => ({ hold, spellings: [hold.path, realDir(hold.path)] }));
+}
+
+/**
+ * Holds are applied on every read, never stored, so a cached finding reflects a hold made or released since. Findings
+ * with no paths, such as load and memory, cannot be held, so the ledger is not read for them.
+ */
 export function withHolds(context: Context, findings: readonly Finding[]): Finding[] {
-  const holds = liveHolds(context.paths, context.now);
+  if (!findings.some((finding) => finding.paths.length)) return [...findings];
+  const held = heldPaths(context);
   return findings.map((finding) => {
-    const held = heldBlockers(holds, finding);
-    return held.length ? { ...finding, blockers: [...finding.blockers, ...held] } : finding;
+    const blockers = heldBlockers(held, finding);
+    return blockers.length ? { ...finding, blockers: [...finding.blockers, ...blockers] } : finding;
   });
 }
 
@@ -3132,7 +3146,7 @@ export function withHolds(context: Context, findings: readonly Finding[]): Findi
  */
 export function ledgerBlockers(context: Context, finding: Finding): string[] {
   const { claims } = readLedger(context.paths);
-  const blockers = heldBlockers(liveHolds(context.paths, context.now), finding);
+  const blockers = heldBlockers(heldPaths(context), finding);
   if (finding.category === "tmp") {
     const claimed = claimedTemp(claims, tempRoots(context.paths)).flatMap((path) => [path, realDir(path)]);
     if (finding.paths.some((path) => claimed.some((claim) => overlaps(claim, path))))

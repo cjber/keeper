@@ -9,7 +9,7 @@ export interface Hold {
   until: string;
   reason: string;
   actor: string;
-  /** When it was made. Holds written before this field existed find it in the audit log. */
+  /** When it was made. A hold written before this field existed lasts until its `until`. */
   at?: string;
 }
 
@@ -59,35 +59,21 @@ export function audit(paths: Paths, event: string, detail: object): void {
   appendFileSync(join(paths.state, "audit.jsonl"), `${JSON.stringify(entry)}\n`);
 }
 
-/**
- * The holds still in force at `now`, each ending at its `until` or a day after it was made, whichever comes first.
- * A hold whose start cannot be found keeps its `until`, with a warning, rather than being dropped.
- */
+/** When a hold ends: its `until`, or a day after it was made, whichever comes first. */
+export function holdEnd(hold: Hold): number {
+  const until = Date.parse(hold.until);
+  return hold.at ? Math.min(until, Date.parse(hold.at) + holdLimitMs) : until;
+}
+
+/** The holds still in force at `now`. A hold with no record of when it was made keeps its `until`, with a warning. */
 export function liveHolds(paths: Paths, now: number): Hold[] {
-  const holds = readLedger(paths).holds;
-  const made = holds.some((hold) => !hold.at) ? holdEvents(paths) : new Map<string, string>();
-  return holds.flatMap((hold) => {
-    const at = hold.at ?? made.get(`${hold.path}\0${hold.until}`);
-    const end = at ? Math.min(Date.parse(hold.until), Date.parse(at) + holdLimitMs) : Date.parse(hold.until);
+  return readLedger(paths).holds.flatMap((hold) => {
+    const end = holdEnd(hold);
     if (end <= now) return [];
-    if (!at)
+    if (!hold.at)
       console.warn(`keeper: no record of when the hold on ${hold.path} was made, so it lasts until ${hold.until}`);
     return [{ ...hold, until: new Date(end).toISOString() }];
   });
-}
-
-function holdEvents(paths: Paths): Map<string, string> {
-  const events = readAudit(paths, Number.MAX_SAFE_INTEGER) as {
-    event?: string;
-    path?: string;
-    until?: string;
-    at?: string;
-  }[];
-  return new Map(
-    events
-      .filter((entry) => entry.event === "hold" && entry.at)
-      .map((entry) => [`${entry.path}\0${entry.until}`, entry.at as string]),
-  );
 }
 
 export function readAudit(paths: Paths, limit: number): unknown[] {
@@ -175,13 +161,16 @@ export async function withLock<T>(paths: Paths, work: () => Promise<T>, waitMs =
 }
 
 /**
- * Changes the ledger under the lock, so a hold cannot land between an apply's check and its move.
+ * Changes the ledger under the lock, so a hold cannot land between an apply's check and its move. Holds that have
+ * ended are dropped on every write, so the ledger stays as small as the holds in force.
  * Returns the ledger as it was before the change.
  */
 export function updateLedger(paths: Paths, change: (ledger: Ledger) => Ledger): Promise<Ledger> {
   return withLock(paths, async () => {
     const before = readLedger(paths);
-    writeLedger(paths, change(before));
+    const after = change(before);
+    const now = Date.now();
+    writeLedger(paths, { ...after, holds: after.holds.filter((hold) => holdEnd(hold) > now) });
     return before;
   });
 }

@@ -251,7 +251,7 @@ actually sampled to judge every unseen app against it. With no samples at all, a
 | `keeper history` | Free space readings and the events that changed it, over 30 days or `--days N` |
 | `keeper sample` | Records free space and which executables are running, as the hourly timer does |
 | `keeper schema` | Describes the CLI as JSON |
-| `keeper auto` | Applies low-risk findings and notifies |
+| `keeper auto` | Scans only the categories it can act on, applies low-risk findings and notifies |
 | `keeper timer install` | Schedules `keeper auto` daily and `keeper sample` hourly with systemd, or `--cron` |
 | `keeper timer remove` | Removes the schedule |
 

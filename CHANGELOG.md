@@ -7,6 +7,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+- **`keeper scan --category load` and `--category memory` answer quickly on a struggling machine.** They no longer
+  read the audit log, look up holds or take a free space reading.
+- **The ledger drops expired holds whenever it is written**, so it stays as small as the holds in force.
+- **`keeper auto` no longer walks home for personal files and apps it can never remove**, so "waits for approval"
+  counts only what a plan with no ids could take.
+- **The nightly and hourly systemd units run at idle disk priority from the start**, covering every thread and
+  machines without `ionice`. Run `keeper timer install` again to update installed units.
+- **A hold recorded before holds stored when they were made now lasts until its expiry**, instead of a day after the
+  audit log shows it was made.
+
 ## [0.11.2] - 2026-12-09
 
 - **Nightly cleanup under systemd is limited to two CPUs in total**, including its child processes. Run

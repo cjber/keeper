@@ -25,12 +25,14 @@ import { join } from "node:path";
 import * as archive from "./archive";
 import { expireArchives } from "./archive";
 import { cachedScan, categoriesOf, lastKnown } from "./cache";
-import { claimRefusal, exit, failure, health, outcomeText, runCli, schema } from "./cli";
+import { claimRefusal, exit, failure, health, outcomeText, runCli, schema, takesReading } from "./cli";
 import { freshen } from "./freshen";
+import { readSamples } from "./history";
 import {
   actor,
   BusyError,
   type Ledger,
+  liveHolds,
   lockWaitMs,
   readAudit,
   readLedger,
@@ -540,20 +542,32 @@ test("a hold blocks a finding that would otherwise be ready, until it expires", 
   expect((await scan(ctx, ["agent"])).findings[0]?.blockers).toEqual([]);
 });
 
-test("a hold made before holds recorded their start lapses a day after the audit log says it was made", async () => {
+test("writing the ledger drops holds that have ended and keeps the live ones", async () => {
+  const hour = 3_600_000;
+  const iso = (offset: number) => new Date(Date.now() + offset).toISOString();
+  const lapsed = { path: join(home, "a"), until: iso(5 * 86_400_000), reason: "r", actor: "a", at: iso(-25 * hour) };
+  const expired = { path: join(home, "b"), until: iso(-hour), reason: "r", actor: "a" };
+  const live = { path: join(home, "c"), until: iso(hour), reason: "r", actor: "a", at: iso(-hour) };
+  writeLedger(ctx.paths, { holds: [lapsed, expired, live], claims: [] });
+  await updateLedger(ctx.paths, (ledger) => ledger);
+  expect(readLedger(ctx.paths).holds).toEqual([live]);
+});
+
+test("a hold with no record of when it was made lasts until its until, without reading the audit log", async () => {
   const batch = join(home, "batch");
   mkdirSync(batch);
   age(batch);
   const until = new Date(Date.now() + 5 * 86_400_000).toISOString();
-  const hold = { path: batch, until, reason: "legacy", actor: "a" };
-  writeLedger(ctx.paths, { holds: [hold], claims: [] });
+  writeLedger(ctx.paths, { holds: [{ path: batch, until, reason: "legacy", actor: "a" }], claims: [] });
   mkdirSync(ctx.paths.state, { recursive: true });
-  const entry = (hoursAgo: number) =>
-    `${JSON.stringify({ at: new Date(Date.now() - hoursAgo * 3_600_000).toISOString(), event: "hold", ...hold })}\n`;
-  writeFileSync(join(ctx.paths.state, "audit.jsonl"), entry(2));
-  expect((await scan(ctx, ["agent"])).findings[0]?.blockers.join()).toContain("held by a");
-  writeFileSync(join(ctx.paths.state, "audit.jsonl"), entry(48));
-  expect((await scan(ctx, ["agent"])).findings[0]?.blockers).toEqual([]);
+  writeFileSync(join(ctx.paths.state, "audit.jsonl"), "not json\n");
+  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    expect(liveHolds(ctx.paths, Date.now() + 4 * 86_400_000).map((hold) => hold.until)).toEqual([until]);
+    expect((await scan(ctx, ["agent"])).findings[0]?.blockers.join()).toContain("held by a");
+  } finally {
+    warn.mockRestore();
+  }
 });
 
 test("a claimed path becomes a finding once stale", async () => {
@@ -1503,6 +1517,33 @@ test("free space readings get their own hourly unit, apart from the nightly run"
   const all = units(["/bin/keeper"], ctx.paths, "/usr/bin");
   expect(all["keeper-sample.timer"]).toContain("OnCalendar=hourly");
   expect(all["keeper-sample.service"]).toContain('"/bin/keeper" "sample"');
+});
+
+test("both scheduled units run at idle disk priority from the moment they start", () => {
+  const all = units(["/bin/keeper"], ctx.paths, "/usr/bin");
+  expect(all["keeper.service"]).toContain("\nIOSchedulingClass=idle\n");
+  expect(all["keeper-sample.service"]).toContain("\nIOSchedulingClass=idle\n");
+});
+
+test("a scan of load or memory alone takes no free space reading, and any disk category or other command does", async () => {
+  expect(takesReading("scan", ["memory"])).toBe(false);
+  expect(takesReading("scan", ["load", "memory"])).toBe(false);
+  expect(takesReading("scan", ["load", "agent"])).toBe(true);
+  expect(takesReading("scan", undefined)).toBe(true);
+  expect(takesReading("status", undefined)).toBe(true);
+  expect(takesReading("hold", undefined)).toBe(false);
+  // The CLI reads its state directory from the environment.
+  const before = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = home;
+  const log = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    expect(await runCli(["scan", "--category", "memory", "--json"])).toBe(exit.ok);
+    expect(readSamples({ ...ctx.paths, state: join(home, "keeper") })).toEqual([]);
+  } finally {
+    log.mockRestore();
+    if (before === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = before;
+  }
 });
 
 test("nightly systemd cleanup has a two-CPU quota", () => {

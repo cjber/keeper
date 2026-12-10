@@ -40,10 +40,12 @@ import {
   count,
   eligible,
   type Finding,
+  momentCategories,
   type Risk,
   risks,
   schemaVersion,
   shellWord,
+  unattendedCategories,
 } from "./types";
 import { recordUsage } from "./usage";
 
@@ -310,7 +312,8 @@ async function auto(): Promise<{ value: { summary: string } & Record<string, unk
   // Freshen first, so the scan judges worktrees against the default branch as it is now.
   const repos = ctx.config.freshen ? primaryCheckouts(ctx) : [];
   const freshened = await Promise.all(repos.map(freshen));
-  const report = await cachedScan(ctx, { reuse: false });
+  // Personal files, apps, load and memory never run unattended, so walking home or sampling processes for them is waste.
+  const report = await cachedScan(ctx, { reuse: false, only: unattendedCategories });
   const ready = report.findings.filter((finding) => bulkEligible(finding) && finding.risk === "low");
   const paths = ctx.paths;
   const outcome = ready.length
@@ -586,6 +589,15 @@ async function dispatch(
 
 const sampled = new Set(["scan", "plan", "apply", "status", "auto"]);
 
+/**
+ * Commands that see or change free space leave a reading, so the history fills in without the timer. A scan of load or
+ * memory alone is asked on a struggling machine and says nothing about disk, so it takes none.
+ */
+export function takesReading(command: string, only: readonly Category[] | undefined): boolean {
+  if (!sampled.has(command)) return false;
+  return !(command === "scan" && only?.every((category) => momentCategories.includes(category)));
+}
+
 /** Returns undefined only when the wizard should open, which callers must never reach without a terminal. */
 export async function runCli(args: readonly string[]): Promise<number | undefined> {
   if (args.includes("--help") || args.includes("-h")) {
@@ -609,8 +621,7 @@ export async function runCli(args: readonly string[]): Promise<number | undefine
     const extra = flags.given.find((flag) => flag !== "--json" && !allowed?.includes(flag));
     if (allowed && extra) throw new UsageError(`${command} does not take ${extra}`);
     const result = await dispatch(flags, command, rest);
-    // Commands that see or change free space leave a reading, so the history fills in without the timer.
-    if (sampled.has(command)) await sample(defaultPaths()).catch(() => undefined);
+    if (takesReading(command, flags.category)) await sample(defaultPaths()).catch(() => undefined);
     console.log(json ? JSON.stringify(result.value) : (result.text ?? JSON.stringify(result.value)));
     return result.code ?? exit.ok;
   } catch (error) {

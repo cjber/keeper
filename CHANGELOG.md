@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+- **Worktree sizes on btrfs no longer count reflinked data in full.** A size is the bytes no other file shares (the
+  Exclusive column of `btrfs filesystem du`), so scans and plans stop overstating what deleting reclaims. Other
+  filesystems keep the `du` size.
 - **`keeper reap` stops what dead agent sessions leave running.** It stops tmux pane scopes whose pane and agent are
   gone and compose stacks in worktrees that no process uses, without removing any container. It reads only `/proc`
   and Docker, logs each stop with its proof and notifies. `--dry-run` lists what it would do, and a `keeper hold`

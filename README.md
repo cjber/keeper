@@ -91,7 +91,8 @@ thing holding a target back, the refusal names `--stale-days 0`, which plans it 
 
 ## Sizes and freed space
 
-Sizes in scans and plans are uncompressed. On btrfs with compression, removing a directory can free far less than its
+Sizes in scans and plans are uncompressed. On btrfs a size counts only the extents no other file shares, so reflinked
+dependencies in a worktree are not counted in full. With compression, removing a directory can free far less than its
 size, and worktree build output often stores in under a third of it. `keeper auto` reports the free space measured after
 its run.
 

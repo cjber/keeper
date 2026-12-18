@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-18
+
 - **Worktree sizes on btrfs no longer count reflinked data in full.** A size is the bytes no other file shares (the
   Exclusive column of `btrfs filesystem du`), so scans and plans stop overstating what deleting reclaims. Other
   filesystems keep the `du` size.

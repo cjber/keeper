@@ -89,8 +89,8 @@ const help = `keeper keeps an Arch machine clean. Output is JSON when stdout is 
                                  with reap, only the reaper
   keeper timer remove            remove the schedule
 
-Sizes are uncompressed, and on btrfs count only extents no other file shares, so btrfs with compression frees less than they show. apply deletes for good, with nothing to
-restore, so the safety lives in what a plan may include: blockers, holds and proof.
+Sizes are uncompressed, so btrfs with compression frees less than they show. On btrfs they count only extents no
+other file shares. apply deletes for good, with nothing to restore, so the safety lives in what a plan may include: blockers, holds and proof.
 Worktrees are low risk only with proof: a merged PR with the same commit or the same changed files, every commit on the default branch, or a clean tree with every commit on a remote after 1 idle day.
 A worktree whose PR is over but which still holds uncommitted files or commits on no remote is archived to ~/.cache/keeper/archive (unpushed.bundle, uncommitted.patch, untracked.tgz, branch) and then deleted: low risk after 1 idle day when a merged PR holds its commits, medium after --stale-days when the PR was closed unmerged or merged without them. keeper auto deletes archives after archiveDays (30).
 Exit codes: 0 ok, 1 error, 2 usage, 3 needs --yes, 4 plan is entirely stale, 5 partly done: some ids skipped or some items not applied, so scan again, 6 another run held the lock for five minutes, so retry; an apply stopped this way reports what it did before the stop.

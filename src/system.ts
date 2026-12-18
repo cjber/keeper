@@ -288,9 +288,9 @@ export async function sizes(paths: readonly string[]): Promise<Map<string, numbe
   };
   const exclusive = await exclusiveSizes([...result.keys()]);
   for (const [path, bytes] of exclusive) result.set(path, bytes);
-  const left = paths.filter((path) => !exclusive.has(path));
-  await walk(left.filter((path) => !nested(path, paths.indexOf(path))));
-  for (const path of left) if (nested(path, paths.indexOf(path))) await walk([path]);
+  const left = [...paths.entries()].filter(([, path]) => !exclusive.has(path));
+  await walk(left.filter(([index, path]) => !nested(path, index)).map(([, path]) => path));
+  for (const [index, path] of left) if (nested(path, index)) await walk([path]);
   return result;
 }
 
@@ -319,7 +319,13 @@ async function exclusiveSizes(paths: readonly string[]): Promise<Map<string, num
     "--",
     ...candidates,
   ]);
-  for (const line of du.stdout.split("\n")) {
+  return parseExclusive(du.stdout, candidates);
+}
+
+/** The Exclusive column (Total, Exclusive, Set shared, Path) of `btrfs filesystem du --raw`, for the paths asked about. */
+export function parseExclusive(output: string, candidates: readonly string[]): Map<string, number> {
+  const found = new Map<string, number>();
+  for (const line of output.split("\n")) {
     const match = /^\s*\d+\s+(\d+)\s+\d+\s+(.+)$/.exec(line);
     if (match && candidates.includes(match[2] as string)) found.set(match[2] as string, Number(match[1]));
   }

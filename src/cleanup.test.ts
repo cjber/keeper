@@ -12,7 +12,7 @@ import {
   launcherOwners,
   scan,
 } from "./scanners";
-import { defaultPaths, run, sizes } from "./system";
+import { defaultPaths, parseExclusive, run, sizes } from "./system";
 import { bulkEligible, eligible, personalCategories } from "./types";
 import { coveredDays, readUsage, recordUsage, type UsageLedger } from "./usage";
 
@@ -386,6 +386,17 @@ test("sizes: a reflinked copy is not counted in full on btrfs", async () => {
   await run(["sync", "-f", join(a, "blob")]);
   const map = await sizes([a, b]);
   expect((map.get(a) ?? 0) + (map.get(b) ?? 0)).toBeLessThan(4_000_000);
+});
+
+test("parseExclusive: reads the Exclusive column and skips headers, totals and unknown paths", () => {
+  const output = [
+    "     Total   Exclusive  Set shared  Filename",
+    "   4.00MiB     1.00MiB     3.00MiB  /a b",
+    "4194304 1048576 3145728 /a b",
+    "4194304 0 4194304 /elsewhere",
+    "",
+  ].join("\n");
+  expect([...parseExclusive(output, ["/a b"])]).toEqual([["/a b", 1048576]]);
 });
 
 test("sizes: a nested path is sized in its own right, in either argument order", async () => {

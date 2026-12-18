@@ -89,8 +89,8 @@ const help = `keeper keeps an Arch machine clean. Output is JSON when stdout is 
                                  with reap, only the reaper
   keeper timer remove            remove the schedule
 
-Sizes are uncompressed, so btrfs with compression frees less than they show. apply deletes for good, with nothing to
-restore, so the safety lives in what a plan may include: blockers, holds and proof.
+Sizes are uncompressed, so btrfs with compression frees less than they show. On btrfs they count only extents no
+other file shares. apply deletes for good, with nothing to restore, so the safety lives in what a plan may include: blockers, holds and proof.
 Worktrees are low risk only with proof: a merged PR with the same commit or the same changed files, every commit on the default branch, or a clean tree with every commit on a remote after 1 idle day.
 A worktree whose PR is over but which still holds uncommitted files or commits on no remote is archived to ~/.cache/keeper/archive (unpushed.bundle, uncommitted.patch, untracked.tgz, branch) and then deleted: low risk after 1 idle day when a merged PR holds its commits, medium after --stale-days when the PR was closed unmerged or merged without them. keeper auto deletes archives after archiveDays (30).
 Exit codes: 0 ok, 1 error, 2 usage, 3 needs --yes, 4 plan is entirely stale, 5 partly done: some ids skipped or some items not applied, so scan again, 6 another run held the lock for five minutes, so retry; an apply stopped this way reports what it did before the stop.
@@ -260,7 +260,7 @@ export function schema() {
       "id, category, risk, action, title, paths, packages, bytes, reason, blockers, explicit, idle (the blocker --stale-days lifts); worktrees add gitDir, branch, head and archive (true when apply saves its uncommitted work first); load findings add cpu and pids; memory stop findings add memory (RAM plus swap bytes), cpu and pids; tmp findings add inodes",
     explicit:
       "true means a person has to name the finding's id in `keeper plan`. A plan with no ids never takes it, whatever --max-risk says",
-    bytes: "uncompressed size, so a compressing filesystem frees less",
+    bytes: "uncompressed size, on btrfs only the extents no other file shares, so a compressing filesystem frees less",
     apply:
       "deletes for good, with no trash or undo. deleted lists each finding's removed paths and bytes, plus the archive directory of a worktree that held uncommitted files or unpushed commits (unpushed.bundle, uncommitted.patch, untracked.tgz, branch), and the log keeps it. staleReasons says why each stale id was left",
     eligible: "blockers is empty and action is not report",

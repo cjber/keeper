@@ -68,7 +68,7 @@ export interface Finding {
   title: string;
   paths: string[];
   packages: string[];
-  /** Uncompressed size. Removing it can free far less on a compressing filesystem such as btrfs. */
+  /** Uncompressed size; on btrfs only the bytes no other file shares. Removing it can free less on a compressing filesystem. */
   bytes: number;
   reason: string;
   /** Any entry here makes the finding ineligible for a plan. */

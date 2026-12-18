@@ -252,11 +252,16 @@ export function writeAtomically(path: string, content: string): void {
 }
 
 /**
- * Allocated bytes for a batch of paths, from one `du` walk over the whole batch. `du` charges a hardlinked inode
- * once per invocation, to the first path that holds it, so sizing each path on its own would count a file linked
- * into many worktrees once per worktree. `-B1` without `--apparent-size` reports allocated blocks, so a sparse
- * file counts for almost nothing. The batch charge is an attribution, not what deleting one path alone frees:
- * a shared inode stays on disk while another link to it does.
+ * Bytes deleting each path can free, for a batch of paths. On btrfs a reflinked file shares extents with its
+ * copies, so `btrfs filesystem du` reports the bytes no other file references (its Exclusive column, from the
+ * FIEMAP shared flag), and a worktree whose dependencies were reflinked is sized by what it alone holds. Extents
+ * two deleted paths share are not counted for either, so a batch never claims more than deleting it frees.
+ *
+ * Elsewhere, and for a path btrfs cannot measure, one `du` walk over the batch reports allocated blocks. `du`
+ * charges a hardlinked inode once per invocation, to the first path that holds it, so sizing each path on its own
+ * would count a file linked into many worktrees once per worktree. `-B1` without `--apparent-size` reports
+ * allocated blocks, so a sparse file counts for almost nothing. The batch charge is an attribution, not what
+ * deleting one path alone frees: a shared inode stays on disk while another link to it does.
  *
  * `du` prints no line for an argument an earlier argument already covers, so only the outermost paths go to the
  * batch walk. A nested path is then sized on a walk of its own, so its size is its standalone size (which counts
@@ -269,10 +274,11 @@ export async function sizes(paths: readonly string[]): Promise<Map<string, numbe
     paths.some(
       (other, otherIndex) => (otherIndex < index && other === path) || (other !== path && path.startsWith(`${other}/`)),
     );
+  // Size walks are the expensive part of every scan. Keep them in the idle CPU and IO classes so a diagnostic
+  // run does not compete with the desktop when the machine is already overloaded.
+  const idle = ["nice", "-n", "19", "ionice", "-c", "3"];
   const walk = async (batch: readonly string[]) => {
-    // Size walks are the expensive part of every scan. Keep them in the idle CPU and IO classes so a diagnostic
-    // run does not compete with the desktop when the machine is already overloaded.
-    const du = await run(["nice", "-n", "19", "ionice", "-c", "3", "du", "-0", "-s", "-x", "-B1", "--", ...batch]);
+    const du = await run([...idle, "du", "-0", "-s", "-x", "-B1", "--", ...batch]);
     for (const line of du.stdout.split("\0")) {
       const tab = line.indexOf("\t");
       if (tab < 0) continue;
@@ -280,7 +286,48 @@ export async function sizes(paths: readonly string[]): Promise<Map<string, numbe
       if (result.has(path)) result.set(path, Number.parseInt(line.slice(0, tab), 10) || 0);
     }
   };
-  await walk(paths.filter((path, index) => !nested(path, index)));
-  for (const [index, path] of paths.entries()) if (nested(path, index)) await walk([path]);
+  const exclusive = await exclusiveSizes([...result.keys()]);
+  for (const [path, bytes] of exclusive) result.set(path, bytes);
+  const left = [...paths.entries()].filter(([, path]) => !exclusive.has(path));
+  await walk(left.filter(([index, path]) => !nested(path, index)).map(([, path]) => path));
+  for (const [index, path] of left) if (nested(path, index)) await walk([path]);
   return result;
+}
+
+/** The Exclusive bytes of each path on btrfs, from one `btrfs filesystem du` call. A path elsewhere is absent. */
+async function exclusiveSizes(paths: readonly string[]): Promise<Map<string, number>> {
+  const found = new Map<string, number>();
+  const types = await run(["stat", "-f", "-c", "%T\t%n", "--", ...paths]);
+  const onBtrfs = types.stdout
+    .split("\n")
+    .filter((line) => line.startsWith("btrfs\t"))
+    .map((line) => line.slice("btrfs\t".length));
+  const candidates = paths.filter((path) => onBtrfs.includes(path));
+  if (!candidates.length) return found;
+  const du = await run([
+    "nice",
+    "-n",
+    "19",
+    "ionice",
+    "-c",
+    "3",
+    "btrfs",
+    "filesystem",
+    "du",
+    "-s",
+    "--raw",
+    "--",
+    ...candidates,
+  ]);
+  return parseExclusive(du.stdout, candidates);
+}
+
+/** The Exclusive column (Total, Exclusive, Set shared, Path) of `btrfs filesystem du --raw`, for the paths asked about. */
+export function parseExclusive(output: string, candidates: readonly string[]): Map<string, number> {
+  const found = new Map<string, number>();
+  for (const line of output.split("\n")) {
+    const match = /^\s*\d+\s+(\d+)\s+\d+\s+(.+)$/.exec(line);
+    if (match && candidates.includes(match[2] as string)) found.set(match[2] as string, Number(match[1]));
+  }
+  return found;
 }

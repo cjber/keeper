@@ -12,7 +12,7 @@ import {
   launcherOwners,
   scan,
 } from "./scanners";
-import { defaultPaths, sizes } from "./system";
+import { defaultPaths, parseExclusive, run, sizes } from "./system";
 import { bulkEligible, eligible, personalCategories } from "./types";
 import { coveredDays, readUsage, recordUsage, type UsageLedger } from "./usage";
 
@@ -372,6 +372,31 @@ test("sizes: a hardlinked file is charged once, to the first path, in allocated 
   expect((map.get(a) ?? 0) + (map.get(b) ?? 0)).toBeLessThan(400_000);
   // A sparse file frees almost nothing, however long it is.
   expect(map.get(sparse) ?? 0).toBeLessThan(1024 ** 2);
+});
+
+test("sizes: a reflinked copy is not counted in full on btrfs", async () => {
+  const a = join(home, "ra");
+  const b = join(home, "rb");
+  mkdirSync(a, { recursive: true });
+  mkdirSync(b, { recursive: true });
+  writeFileSync(join(a, "blob"), Buffer.alloc(4_000_000, 1));
+  const copy = await run(["cp", "--reflink=always", join(a, "blob"), join(b, "blob")]);
+  // Only a reflink-capable filesystem can share extents; elsewhere there is nothing to measure.
+  if (copy.code !== 0) return;
+  await run(["sync", "-f", join(a, "blob")]);
+  const map = await sizes([a, b]);
+  expect((map.get(a) ?? 0) + (map.get(b) ?? 0)).toBeLessThan(4_000_000);
+});
+
+test("parseExclusive: reads the Exclusive column and skips headers, totals and unknown paths", () => {
+  const output = [
+    "     Total   Exclusive  Set shared  Filename",
+    "   4.00MiB     1.00MiB     3.00MiB  /a b",
+    "4194304 1048576 3145728 /a b",
+    "4194304 0 4194304 /elsewhere",
+    "",
+  ].join("\n");
+  expect([...parseExclusive(output, ["/a b"])]).toEqual([["/a b", 1048576]]);
 });
 
 test("sizes: a nested path is sized in its own right, in either argument order", async () => {

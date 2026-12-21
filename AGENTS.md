@@ -1,7 +1,6 @@
 # keeper
 
-Finds disposable data on an Arch machine and removes it through a reviewable plan. The CLI is the primary surface. The wizard is a thin layer over the same functions.
-
+Finds disposable data on an Arch machine and removes it through a reviewable plan.
 ## Commands
 
 - `bun install --frozen-lockfile`, then `bun run gate`: biome, tsc, tests and the changelog check.
@@ -11,21 +10,12 @@ Finds disposable data on an Arch machine and removes it through a reviewable pla
 - Every version needs a `CHANGELOG.md` entry. `python3 scripts/wordmark.py` regenerates `assets/`.
 - CI also runs actionlint, zizmor, gitleaks and the binary package install on Arch.
 
-## Layout
-
-- `src/scanners.ts`: read-only findings and their blockers
-- `src/archive.ts`: saves and expires the archive a worktree gets before deletion
-- `src/ops.ts`: plans, apply and deletion, and emptying the trash older versions kept
-- `src/ledger.ts`: holds, claims, audit log, lock
-- `src/usage.ts`: last-seen ledger of running executables, folded to packages; written by `keeper sample`, read by `apps`; coverage comes from the hours actually sampled, never from `since`
-- `src/reap.ts`: `keeper reap`, which stops orphaned pane scopes and idle compose stacks from `/proc` and Docker only
-- `src/cli.ts`: argument parsing, output, exit codes
-- `src/freshen.ts`: returns main checkouts to the default branch and fast-forwards them
-- `src/timer.ts`: systemd and cron schedules
-- `src/wizard.tsx`: selection UI, with no safety rules of its own
-
 ## Rules
 
+- The CLI is the primary surface. The wizard (`src/wizard.tsx`) has no safety rules of its own, so it and the CLI
+  behave the same.
+- App usage coverage comes from the hours actually sampled, never from `since`, because a stopped timer or a machine
+  that was off leaves gaps.
 - Scanners never write. Run git with `--no-optional-locks`, because `git status` otherwise refreshes the index and destroys the activity signal.
 - A safety rule belongs in a scanner as a blocker, so agents, the timer and the wizard all get it.
 - Do not treat atime, or the git index mtime, as evidence of use.

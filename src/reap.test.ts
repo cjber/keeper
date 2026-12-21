@@ -3,7 +3,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { holdEnd, liveHolds, readAudit, writeLedger } from "./ledger";
-import { paneScope, type ReapReport, readProcesses, reap } from "./reap";
+import { paneScope, type ReapReport, reap } from "./reap";
 import { type Config, defaultConfig } from "./scanners";
 import { defaultPaths, type Paths, run } from "./system";
 import { units } from "./timer";
@@ -124,6 +124,39 @@ async function waitGone(pid: number): Promise<string> {
     await Bun.sleep(100);
   }
 }
+
+live("a scope a live session still works beside is spared even though its shell is gone", async () => {
+  const tree = join(home, ".worktrees", "repo", "feature");
+  const cwd = join(tree, "tools", "e2e");
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(join(tree, ".git"), "gitdir: /elsewhere\n");
+  const scope = await pane(abandoned, cwd);
+  expect(scope).toBeDefined();
+  const worker = Bun.spawn(["sleep", "600"], { cwd: tree, stdout: "ignore", stderr: "ignore" });
+  try {
+    await Bun.sleep(1500);
+    const report = await reap(paths, config, { dryRun: true, scopes: scopeOf(scope as string), docker: false });
+    expect(reaped(report)).toEqual([]);
+    expect(spared(report)).toEqual([scope as string]);
+    expect(report.spared[0]?.reason).toContain("is working in");
+    expect(report.spared[0]?.reason).toContain("sleep");
+  } finally {
+    worker.kill();
+    await worker.exited;
+  }
+});
+
+live("a worktree scope no live process works in is still reaped", async () => {
+  const tree = join(home, ".worktrees", "repo", "idle");
+  const cwd = join(tree, "tools", "e2e");
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(join(tree, ".git"), "gitdir: /elsewhere\n");
+  const scope = await pane(abandoned, cwd);
+  expect(scope).toBeDefined();
+  await Bun.sleep(1500);
+  const report = await reap(paths, config, { dryRun: true, scopes: scopeOf(scope as string), docker: false });
+  expect(reaped(report)).toEqual([scope as string]);
+});
 
 live("the grace period spares a scope that was only just left", async () => {
   const scope = await pane(abandoned);

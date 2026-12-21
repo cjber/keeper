@@ -136,13 +136,17 @@ interface Verdict {
 /**
  * A pane scope is an orphan when the session that spawned it is provably gone: no member hangs from a tmux server (a
  * live pane), no member is an agent harness, and every member's parent is init, the user manager or another member,
- * which is what a process is left with once its pane or agent has died. Age is only the grace for a scope whose every process is new; a loop that keeps respawning a child is judged by its oldest process.
+ * which is what a process is left with once its pane or agent has died. A process left behind can still belong to a
+ * session that lives outside the scope and works in the same worktree or scratch tree, so a live process working
+ * there spares the scope too, as it does a compose stack. Age is only the grace for a scope whose every process is
+ * new; a loop that keeps respawning a child is judged by its oldest process.
  */
 function orphanScopes(
   procs: readonly Proc[],
   config: Config,
   holds: readonly Hold[],
   scopes: RegExp,
+  roots: readonly string[],
   memory: (pid: number) => number,
 ): Verdict {
   const byPid = new Map(procs.map((proc) => [proc.pid, proc]));
@@ -151,25 +155,45 @@ function orphanScopes(
   const groups = new Map<string, Proc[]>();
   for (const proc of procs)
     if (scopes.test(proc.cgroup)) groups.set(proc.cgroup, [...(groups.get(proc.cgroup) ?? []), proc]);
-  const verdict: Verdict = { reaped: [], spared: [] };
+  const candidates = new Map<string, Proc[]>();
   for (const [cgroup, members] of groups) {
     const pids = new Set(members.map((member) => member.pid));
+    if (
+      members.some(
+        (member) =>
+          caller.has(member.pid) ||
+          agents.has(member.name) ||
+          agents.has(member.comm) ||
+          byPid.get(member.ppid)?.comm.startsWith("tmux") ||
+          !(member.ppid === 1 || pids.has(member.ppid) || byPid.get(member.ppid)?.comm === "systemd"),
+      )
+    )
+      continue;
+    candidates.set(cgroup, members);
+  }
+  const busy = procs.filter((proc) => !candidates.has(proc.cgroup));
+  const verdict: Verdict = { reaped: [], spared: [] };
+  for (const [cgroup, members] of candidates) {
     const scope = basename(cgroup);
-    const live = members.some(
-      (member) =>
-        caller.has(member.pid) ||
-        agents.has(member.name) ||
-        agents.has(member.comm) ||
-        byPid.get(member.ppid)?.comm.startsWith("tmux") ||
-        !(member.ppid === 1 || pids.has(member.ppid) || byPid.get(member.ppid)?.comm === "systemd"),
-    );
-    if (live) continue;
     const oldest = Math.max(...members.map((member) => member.age));
     const hold = heldBy(
       holds,
       members.map((member) => member.cwd),
     );
-    if (hold) verdict.spared.push({ kind: "scope", target: scope, reason: holdReason(hold) });
+    const trees = members.flatMap((member) => {
+      const cwd = member.cwd;
+      const root = cwd && roots.find((item) => within(cwd, item));
+      return cwd && root ? [treeRoot(cwd, root)] : [];
+    });
+    const user = busy.find((proc) => trees.some((tree) => within(proc.cwd, tree)));
+    const userTree = user && trees.find((tree) => within(user.cwd, tree));
+    if (user && userTree)
+      verdict.spared.push({
+        kind: "scope",
+        target: scope,
+        reason: `${user.name} (pid ${user.pid}) is working in ${userTree}`,
+      });
+    else if (hold) verdict.spared.push({ kind: "scope", target: scope, reason: holdReason(hold) });
     else if (oldest < config.reapGraceMinutes * 60)
       verdict.spared.push({
         kind: "scope",
@@ -327,27 +351,21 @@ export async function reap(paths: Paths, config: Config, options: ReapOptions): 
   const scopes = options.scopes ?? paneScope;
   const procs = readProcesses();
   const holds = liveHolds(paths, now);
-  const found = orphanScopes(procs, config, holds, scopes, heldMemory);
+  const roots = [...paths.worktrees, ...scratchRoots(paths.home, config.agentRoots)];
+  const found = orphanScopes(procs, config, holds, scopes, roots, heldMemory);
   const dead = new Set(found.reaped.flatMap((item) => item.pids));
   const cgroupOf = new Map(procs.map((proc) => [proc.pid, proc.cgroup]));
   const busy = procs.filter((proc) => !dead.has(proc.pid));
   const stacks: Verdict =
     options.docker === false
       ? { reaped: [], spared: [] }
-      : orphanStacks(
-          await composeContainers(warnings),
-          [...paths.worktrees, ...scratchRoots(paths.home, config.agentRoots)],
-          busy,
-          holds,
-          config.reapGraceMinutes,
-          now,
-        );
+      : orphanStacks(await composeContainers(warnings), roots, busy, holds, config.reapGraceMinutes, now);
   const spared = [...found.spared, ...stacks.spared];
   let reaped = [...found.reaped, ...stacks.reaped];
   if (!options.dryRun) {
     // Judged again right before stopping, so a pane that came back or a pid that was reused meanwhile is left alone.
     const fresh = readProcesses();
-    const still = new Set(orphanScopes(fresh, config, holds, scopes, () => 0).reaped.map((item) => item.target));
+    const still = new Set(orphanScopes(fresh, config, holds, scopes, roots, () => 0).reaped.map((item) => item.target));
     const cgroupNow = new Map(fresh.map((proc) => [proc.pid, proc.cgroup]));
     const done: Reaped[] = [];
     for (const item of reaped) {

@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+- **`keeper reap` leaves a live session's display and apps running.** A process whose shell has exited is spared while
+  another live process works in the same worktree or scratch tree.
+
 ## [0.12.0] - 2026-12-18
 
 - **Worktree sizes on btrfs no longer count reflinked data in full.** A size is the bytes no other file shares (the

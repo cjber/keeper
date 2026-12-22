@@ -128,6 +128,24 @@ function callerChain(byPid: ReadonlyMap<number, Proc>): Set<number> {
   return chain;
 }
 
+/** Each running Claude Code session's id and pid, from the record it keeps in `~/.claude/sessions/<pid>.json`. */
+function claudeSessions(home: string, procs: readonly Proc[], agents: ReadonlySet<string>): Map<string, number> {
+  const sessions = new Map<string, number>();
+  for (const { pid, name, comm } of procs) {
+    // A record outlives a killed session, and its pid can be reused by another program.
+    if (!agents.has(name) && !agents.has(comm)) continue;
+    const record = attempt(() => JSON.parse(readFileSync(join(home, ".claude", "sessions", `${pid}.json`), "utf8")));
+    if (typeof record?.sessionId === "string") sessions.set(record.sessionId, pid);
+  }
+  return sessions;
+}
+
+/** The Claude Code session that started a process: every child inherits its id. */
+function sessionOf(pid: number): string | undefined {
+  const environ = attempt(() => readFileSync(`/proc/${pid}/environ`, "utf8")) ?? "";
+  return /(?:^|\0)CLAUDE_CODE_SESSION_ID=([^\0]+)/.exec(environ)?.[1];
+}
+
 interface Verdict {
   reaped: Reaped[];
   spared: Spared[];
@@ -136,18 +154,22 @@ interface Verdict {
 /**
  * A pane scope is an orphan when the session that spawned it is provably gone: no member hangs from a tmux server (a
  * live pane), no member is an agent harness, and every member's parent is init, the user manager or another member,
- * which is what a process is left with once its pane or agent has died. Age is only the grace for a scope whose every process is new; a loop that keeps respawning a child is judged by its oldest process.
+ * which is what a process is left with once its pane or agent has died. A display or app can also outlive its pane while
+ * the Claude session that started it runs on in another one, so a member that inherited a live session's id spares the
+ * scope. Age is only the grace for a scope whose every process is new; a loop that keeps respawning a child is judged by its oldest process.
  */
 function orphanScopes(
   procs: readonly Proc[],
   config: Config,
   holds: readonly Hold[],
   scopes: RegExp,
+  home: string,
   memory: (pid: number) => number,
 ): Verdict {
   const byPid = new Map(procs.map((proc) => [proc.pid, proc]));
   const caller = callerChain(byPid);
   const agents = new Set(config.reapAgents);
+  const sessions = claudeSessions(home, procs, agents);
   const groups = new Map<string, Proc[]>();
   for (const proc of procs)
     if (scopes.test(proc.cgroup)) groups.set(proc.cgroup, [...(groups.get(proc.cgroup) ?? []), proc]);
@@ -164,6 +186,15 @@ function orphanScopes(
         !(member.ppid === 1 || pids.has(member.ppid) || byPid.get(member.ppid)?.comm === "systemd"),
     );
     if (live) continue;
+    const owner = members.map((member) => sessions.get(sessionOf(member.pid) ?? "")).find((pid) => pid !== undefined);
+    if (owner !== undefined) {
+      verdict.spared.push({
+        kind: "scope",
+        target: scope,
+        reason: `its Claude session (pid ${owner}) is still running`,
+      });
+      continue;
+    }
     const oldest = Math.max(...members.map((member) => member.age));
     const hold = heldBy(
       holds,
@@ -327,7 +358,7 @@ export async function reap(paths: Paths, config: Config, options: ReapOptions): 
   const scopes = options.scopes ?? paneScope;
   const procs = readProcesses();
   const holds = liveHolds(paths, now);
-  const found = orphanScopes(procs, config, holds, scopes, heldMemory);
+  const found = orphanScopes(procs, config, holds, scopes, paths.home, heldMemory);
   const dead = new Set(found.reaped.flatMap((item) => item.pids));
   const cgroupOf = new Map(procs.map((proc) => [proc.pid, proc.cgroup]));
   const busy = procs.filter((proc) => !dead.has(proc.pid));
@@ -347,7 +378,9 @@ export async function reap(paths: Paths, config: Config, options: ReapOptions): 
   if (!options.dryRun) {
     // Judged again right before stopping, so a pane that came back or a pid that was reused meanwhile is left alone.
     const fresh = readProcesses();
-    const still = new Set(orphanScopes(fresh, config, holds, scopes, () => 0).reaped.map((item) => item.target));
+    const still = new Set(
+      orphanScopes(fresh, config, holds, scopes, paths.home, () => 0).reaped.map((item) => item.target),
+    );
     const cgroupNow = new Map(fresh.map((proc) => [proc.pid, proc.cgroup]));
     const done: Reaped[] = [];
     for (const item of reaped) {

@@ -125,38 +125,32 @@ async function waitGone(pid: number): Promise<string> {
   }
 }
 
-live("a scope a live session still works beside is spared even though its shell is gone", async () => {
-  const tree = join(home, ".worktrees", "repo", "feature");
-  const cwd = join(tree, "tools", "e2e");
-  mkdirSync(cwd, { recursive: true });
-  writeFileSync(join(tree, ".git"), "gitdir: /elsewhere\n");
-  const scope = await pane(abandoned, cwd);
-  expect(scope).toBeDefined();
-  const worker = Bun.spawn(["sleep", "600"], { cwd: tree, stdout: "ignore", stderr: "ignore" });
-  try {
-    await Bun.sleep(1500);
-    const report = await reap(paths, config, { dryRun: true, scopes: scopeOf(scope as string), docker: false });
-    expect(reaped(report)).toEqual([]);
-    expect(spared(report)).toEqual([scope as string]);
-    expect(report.spared[0]?.reason).toContain("is working in");
-    expect(report.spared[0]?.reason).toContain("sleep");
-  } finally {
-    worker.kill();
-    await worker.exited;
-  }
-});
-
-live("a worktree scope no live process works in is still reaped", async () => {
-  const tree = join(home, ".worktrees", "repo", "idle");
-  const cwd = join(tree, "tools", "e2e");
-  mkdirSync(cwd, { recursive: true });
-  writeFileSync(join(tree, ".git"), "gitdir: /elsewhere\n");
-  const scope = await pane(abandoned, cwd);
-  expect(scope).toBeDefined();
-  await Bun.sleep(1500);
-  const report = await reap(paths, config, { dryRun: true, scopes: scopeOf(scope as string), docker: false });
-  expect(reaped(report)).toEqual([scope as string]);
-});
+live(
+  "what a running Claude session started is spared after its pane is gone, and reaped once the session ends",
+  async () => {
+    const scope = await pane(`CLAUDE_CODE_SESSION_ID=session-1 ${abandoned}`);
+    expect(scope).toBeDefined();
+    const claude = join(home, "claude");
+    copyFileSync("/usr/bin/sleep", claude);
+    const session = Bun.spawn([claude, "600"], { cwd: "/", stdout: "ignore", stderr: "ignore" });
+    const sessions = join(home, ".claude", "sessions");
+    mkdirSync(sessions, { recursive: true });
+    writeFileSync(join(sessions, `${session.pid}.json`), JSON.stringify({ pid: session.pid, sessionId: "session-1" }));
+    const judge = () => reap(paths, config, { dryRun: true, scopes: scopeOf(scope as string), docker: false });
+    try {
+      await Bun.sleep(1500);
+      const report = await judge();
+      expect(reaped(report)).toEqual([]);
+      expect(report.spared).toEqual([
+        { kind: "scope", target: scope as string, reason: `its Claude session (pid ${session.pid}) is still running` },
+      ]);
+    } finally {
+      session.kill();
+      await session.exited;
+    }
+    expect(reaped(await judge())).toEqual([scope as string]); // its record is still there
+  },
+);
 
 live("the grace period spares a scope that was only just left", async () => {
   const scope = await pane(abandoned);

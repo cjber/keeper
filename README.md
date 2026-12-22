@@ -232,7 +232,8 @@ it runs no git, network or disk walk, so a ten minute timer costs well under a s
 owner is provably gone:
 
 - **A tmux pane scope** (`tmux-spawn-*.scope`) is reaped when no process in it hangs from a tmux server or is an
-  agent harness (`reapAgents`), and every process in it was reparented to init or the user manager. The scope's
+  agent harness (`reapAgents`), every process in it was reparented to init or the user manager, and none was started
+  by a Claude session that is still running. The scope's
   processes get SIGTERM, then SIGKILL.
 - **A compose stack** is stopped, never removed, when its working directory is under a worktree root or scratch root
   and no process of yours has its working directory in that tree. `docker start` brings it back with its volumes.

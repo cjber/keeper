@@ -21,7 +21,6 @@ export interface Proc {
   comm: string;
   /** Program name from argv[0], so a script run through an interpreter still reads as itself. */
   name: string;
-  command: string;
   cgroup: string;
   /** Seconds since it started. */
   age: number;
@@ -95,7 +94,6 @@ export function readProcesses(): Proc[] {
             ppid: Number(fields[1]),
             comm,
             name: basename(command.split(" ")[0] ?? comm),
-            command,
             cgroup,
             age: uptime - Number(fields[19]) / clockTicks,
             cwd: attempt(() => readlinkSync(`/proc/${pid}/cwd`)),

@@ -7,8 +7,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-23
+
 - **`keeper reap` leaves a live session's display and apps running.** What a Claude session started is
   spared for as long as that session runs, even after the pane it was started in has closed.
+- **Dependencies updated** to their latest compatible versions.
 
 ## [0.12.0] - 2026-12-18
 

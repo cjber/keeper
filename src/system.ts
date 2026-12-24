@@ -11,7 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { availableParallelism, homedir, loadavg } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 export interface Result {
@@ -23,12 +23,38 @@ export interface Result {
 /**
  * Spawning blocks the calling thread for about a millisecond per child, and a scan starts thousands.
  * Started all at once they freeze the wizard and flood a machine that is already loaded, so few run at a time.
+ * Unset until the first child, which sizes it from the machine (`machineChildLimit`).
  */
-let maxChildren = 12;
+let maxChildren: number | undefined;
 
 /** Lowers how many children run at once, for a run nobody waits on, such as `keeper auto`. */
 export function limitChildren(limit: number): void {
   maxChildren = limit;
+}
+
+/**
+ * How many children a scan runs at once: at most 12, and never more than the machine has spare CPU or memory for.
+ * Nice and idle IO class do not bound memory: a fixed dozen git processes on a repository with 412k loose objects
+ * pushed a loaded WSL machine into swap and froze it. Logical CPUs minus the rounded-up 1-minute load average leaves
+ * out cores already busy. One child per GiB of MemAvailable, because one git on a large repository can use hundreds of
+ * MiB. Never below 1, so a scan still finishes.
+ */
+export function childLimit(cpus: number, load: number, memAvailableBytes: number): number {
+  return Math.max(1, Math.min(12, cpus - Math.ceil(load), Math.floor(memAvailableBytes / 1024 ** 3)));
+}
+
+/** MemAvailable from `/proc/meminfo` in bytes; unreadable reads as none, so the limit falls to one child. */
+function memAvailable(): number {
+  try {
+    const kib = Number(/^MemAvailable:\s+(\d+)\s+kB/m.exec(readFileSync("/proc/meminfo", "utf8"))?.[1]);
+    return Number.isFinite(kib) ? kib * 1024 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function machineChildLimit(): number {
+  return childLimit(availableParallelism(), loadavg()[0] ?? 0, memAvailable());
 }
 let children = 0;
 const waiting: (() => void)[] = [];
@@ -42,6 +68,7 @@ export const timedOut = 124;
  */
 export async function run(argv: string[], cwd?: string, timeoutMs?: number): Promise<Result> {
   // A finishing child hands its slot straight to the next waiter, so the count never overshoots.
+  maxChildren ??= machineChildLimit();
   if (children >= maxChildren) await new Promise<void>((resolve) => waiting.push(resolve));
   else children++;
   try {

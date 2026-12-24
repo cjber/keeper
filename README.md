@@ -288,6 +288,9 @@ actually sampled to judge every unseen app against it. With no samples at all, a
 
 Set `KEEPER_ACTOR` to name yourself in holds, claims and the log.
 
+A scan runs at most 12 git and du children at once, fewer when CPUs are busy or `MemAvailable` is low (one child per
+GiB), and never fewer than 1; `keeper auto` runs 2.
+
 ## Configuration
 
 keeper runs with no configuration. Everything is optional in `~/.config/keeper/config.toml`, and an unknown key is an

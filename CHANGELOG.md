@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-25
+
 - **A scan sizes how many children it runs to the machine, so it no longer freezes a loaded one.** It runs at most 12
   git and du children at once, fewer when CPUs are busy (logical CPUs minus the rounded-up load average) or memory is
   short (one per GiB of `MemAvailable`), and never fewer than 1. `keeper auto` stays at 2.

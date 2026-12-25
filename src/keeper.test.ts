@@ -2249,6 +2249,138 @@ test("local history that starts at a root commit is still proven by patch id", a
   expect(report.findings[0]?.blockers).toEqual([]);
 });
 
+/** Scans worktrees in a child process whose `git` runs `before`, a line of shell, ahead of the real one. */
+async function scanWithGit(before: string, pullRequests: readonly PullRequest[], overrides: Partial<Context> = {}) {
+  const bin = join(home, "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "git"), `#!/bin/sh\n${before}\nexec ${Bun.which("git")} "$@"\n`, { mode: 0o755 });
+  const script = `import { scan } from ${JSON.stringify(join(import.meta.dir, "scanners.ts"))};
+    const { pullRequests, ...context } = JSON.parse(process.env.KEEPER_TEST_CONTEXT);
+    console.log(JSON.stringify(await scan({ ...context, pullRequests: async () => pullRequests }, ["worktree"])));`;
+  const child = Bun.spawn([process.execPath, "-e", script], {
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      KEEPER_TEST_CONTEXT: JSON.stringify({ ...ctx, ...overrides, pullRequests }),
+    },
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  return JSON.parse(await new Response(child.stdout).text()) as Awaited<ReturnType<typeof scan>>;
+}
+
+test("a scan spawns the same number of git processes for 3 and for 60 merged pull requests", async () => {
+  const path = await worktree("counted");
+  const main = join(home, "counted-main");
+  writeFileSync(join(path, "work"), "work");
+  await git(path, "add", ".");
+  await git(path, "commit", "-qm", "work");
+  const local = await git(path, "rev-parse", "HEAD");
+  // A PR branch based on a moved main cherry-picks the local commit, and its squash merge lands on the default branch.
+  await git(main, "checkout", "-qb", "b-other");
+  writeFileSync(join(main, "base"), "moved");
+  await git(main, "add", ".");
+  await git(main, "commit", "-qm", "base moved");
+  await git(main, "cherry-pick", local);
+  const head = await git(main, "rev-parse", "HEAD");
+  await git(main, "checkout", "-q", "main");
+  await git(main, "merge", "-q", "--squash", "b-other");
+  await git(main, "commit", "-qm", "squash");
+  const merge = await git(main, "rev-parse", "HEAD");
+  await git(main, "push", "-q", "origin", "HEAD:main");
+  await git(main, "remote", "set-head", "origin", "main");
+  const others = await Promise.all(
+    Array.from({ length: 60 }, (_, i) => git(main, "commit-tree", "-p", "HEAD", "-m", `other ${i}`, "HEAD^{tree}")),
+  );
+  const listed = (count: number): PullRequest[] =>
+    [...others.slice(0, count - 1), head].map((oid, i) => ({
+      number: i + 1,
+      state: "MERGED",
+      headRefName: `b-other-${i}`,
+      headRefOid: oid,
+      mergeCommit: { oid: merge },
+    }));
+  const calls = async (count: number) => {
+    const log = join(home, `git-calls-${count}`);
+    const report = await scanWithGit(`echo "$*" >> ${log}`, listed(count));
+    expect(report.findings[0]?.reason).toContain(`PR #${count}`);
+    return readFileSync(log, "utf8").match(/^--no-optional-locks/gm)?.length;
+  };
+  expect(await calls(60)).toBe(await calls(3));
+}, 10_000);
+
+test("merged PRs holding one local commit each do not prove it, but one holding both by patch id does", async () => {
+  const path = await worktree("parts");
+  const main = join(home, "parts-main");
+  writeFileSync(join(path, "a"), "A");
+  await git(path, "add", ".");
+  await git(path, "commit", "-qm", "A");
+  const a = await git(path, "rev-parse", "HEAD");
+  writeFileSync(join(path, "b"), "B");
+  await git(path, "add", ".");
+  await git(path, "commit", "-qm", "B");
+  const b = await git(path, "rev-parse", "HEAD");
+  const branch = async (name: string, mark: string, picks: string[]) => {
+    await git(main, "checkout", "-q", "main");
+    await git(main, "checkout", "-qb", name);
+    writeFileSync(join(main, mark), mark);
+    await git(main, "add", ".");
+    await git(main, "commit", "-qm", mark);
+    for (const pick of picks) await git(main, "cherry-pick", pick);
+    return git(main, "rev-parse", "HEAD");
+  };
+  const one = await branch("b-one", "one", [a]);
+  const two = await branch("b-two", "two", [b]);
+  const both = await branch("b-both", "both", [a, b]);
+  await git(main, "checkout", "-q", "main");
+  await git(main, "commit", "--allow-empty", "-qm", "squash");
+  await git(main, "push", "-q", "origin", "HEAD:main");
+  await git(main, "remote", "set-head", "origin", "main");
+  const merge = await git(main, "rev-parse", "HEAD");
+  const listed = (...heads: string[]) => ({
+    ...ctx,
+    pullRequests: async (): Promise<PullRequest[]> =>
+      heads.map((oid, i) => ({
+        number: i + 7,
+        state: "MERGED",
+        headRefName: `b-pr-${i}`,
+        headRefOid: oid,
+        mergeCommit: { oid: merge },
+      })),
+  });
+  const blocked = await scan(listed(one, two), ["worktree"]);
+  expect(blocked.findings[0]?.blockers.join()).toContain("2 commits on no remote");
+  const proven = await scan(listed(one, two, both), ["worktree"]);
+  expect(proven.findings[0]).toMatchObject({ risk: "low", blockers: [] });
+  expect(proven.findings[0]?.reason).toContain("PR #9");
+  // Another PR reaching the first commit itself does not hide that this one picked it.
+  const shared = await scan(listed(a, both), ["worktree"]);
+  expect(shared.findings[0]?.reason).toContain("PR #8");
+});
+
+test("a git that hangs leaves its own worktree unproven and the rest of the scan still returns", async () => {
+  const hung = await worktree("hung-git");
+  const base = await git(hung, "rev-parse", "HEAD");
+  await git(hung, "commit", "-qm", "work", "--allow-empty");
+  const quick = await worktree("quick-git");
+  await git(quick, "commit", "-qm", "work", "--allow-empty");
+  const merged = (number: number, name: string, oid: string): PullRequest => ({
+    number,
+    state: "MERGED",
+    headRefName: name,
+    headRefOid: oid,
+  });
+  const report = await scanWithGit(
+    `case "$PWD $*" in "${hung} "*--ancestry-path*) exec sleep 30 ;; esac`,
+    [merged(7, "b-hung-git", base), merged(8, "b-quick-git", await git(quick, "rev-parse", "HEAD"))],
+    { gitTimeout: 1000 },
+  );
+  const finding = (path: string) => report.findings.find((candidate) => candidate.paths[0] === path);
+  expect(finding(hung)?.blockers.join()).toContain("git did not finish within 1 s");
+  expect(finding(hung)?.blockers.join()).toContain("1 commit on no remote");
+  expect(finding(quick)).toMatchObject({ risk: "low", blockers: [] });
+}, 10_000);
+
 test("a checkout whose status cannot be read is blocked even when merged", async () => {
   const path = await worktree("unreadable");
   const head = await git(path, "rev-parse", "HEAD");

@@ -289,7 +289,8 @@ actually sampled to judge every unseen app against it. With no samples at all, a
 Set `KEEPER_ACTOR` to name yourself in holds, claims and the log.
 
 A scan runs at most 12 git and du children at once, fewer when CPUs are busy or `MemAvailable` is low (one child per
-GiB), and never fewer than 1; `keeper auto` runs 2.
+GiB), and never fewer than 1; `keeper auto` runs 2. A git call that runs for more than 2 minutes in a worktree scan is
+stopped, which leaves that worktree blocked as unproven while the scan carries on.
 
 ## Configuration
 

@@ -10,6 +10,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **A scan sizes how many children it runs to the machine, so it no longer freezes a loaded one.** It runs at most 12
   git and du children at once, fewer when CPUs are busy (logical CPUs minus the rounded-up load average) or memory is
   short (one per GiB of `MemAvailable`), and never fewer than 1. `keeper auto` stays at 2.
+- **A worktree scan no longer stalls on a repository with many merged pull requests.** It asks git about all of them at
+  once instead of starting a process for each, so a scan that took half a minute takes well under a second. A git call
+  that runs for more than 2 minutes is stopped and leaves its worktree blocked as unproven, and the plan still returns.
 
 ## [0.12.1] - 2026-12-23
 

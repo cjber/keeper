@@ -580,7 +580,10 @@ async function listPullRequests(repo: string, branch?: string, timeout = pullReq
  */
 export async function headOwner(repo: string, branch: string): Promise<string> {
   const config = async (key: string) => {
-    const result = await run(["git", "--no-optional-locks", "-C", repo, "config", "--get", key]);
+    const argv = ["git", "--no-optional-locks", "-C", repo, "config", "--get", key];
+    const result = await run(argv, undefined, gitTimeoutMs);
+    // An unread remote would name the wrong owner, so it is a failed lookup.
+    if (result.code === timedOut) throw new LookupTimeout(result.stderr);
     return result.code === 0 ? result.stdout : "";
   };
   const remote =

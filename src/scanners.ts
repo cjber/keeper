@@ -258,6 +258,8 @@ export interface Context {
   retryPause?: number;
   /** Milliseconds one page of a `gh` pull request lookup may take. Falls back to `pullRequestTimeoutMs`. Tests shorten it. */
   pullRequestTimeout?: number;
+  /** Milliseconds one git call in a worktree scan may take. Falls back to `gitTimeoutMs`. Tests shorten it. */
+  gitTimeout?: number;
   /**
    * Finding ids a plan names. When set, the agent, build and worktree scans inspect, measure and check only these
    * paths, because planning or applying a few ids must not examine every other tree in their category. The rest are
@@ -526,6 +528,15 @@ const noGh = [127, 4];
  */
 const pullRequestTimeoutMs = 60_000;
 
+/**
+ * How long one git call in a worktree scan may take. One lookup has taken 50 s on a disk under heavy IO pressure, so two
+ * minutes leaves a slow git room and still ends one that is stuck.
+ */
+const gitTimeoutMs = 120_000;
+
+/** Runs one command for a worktree. A call that ran out of time answers with a failure, so it can never prove anything. */
+type Command = (...args: string[]) => Promise<{ code: number; stdout: string }>;
+
 /** A lookup that used up its whole wait. Not retried: it already waited longer than every retry pause together. */
 class LookupTimeout extends Error {}
 
@@ -569,7 +580,10 @@ async function listPullRequests(repo: string, branch?: string, timeout = pullReq
  */
 export async function headOwner(repo: string, branch: string): Promise<string> {
   const config = async (key: string) => {
-    const result = await run(["git", "--no-optional-locks", "-C", repo, "config", "--get", key]);
+    const argv = ["git", "--no-optional-locks", "-C", repo, "config", "--get", key];
+    const result = await run(argv, undefined, gitTimeoutMs);
+    // An unread remote would name the wrong owner, so it is a failed lookup.
+    if (result.code === timedOut) throw new LookupTimeout(result.stderr);
     return result.code === 0 ? result.stdout : "";
   };
   const remote =
@@ -648,49 +662,140 @@ const unfinishedOperations = ["rebase-merge", "rebase-apply", "BISECT_LOG", "MER
  * refs/pull/N/head after the branch is deleted, so the commits stay on a remote. Commits cherry-picked onto another
  * branch have new SHAs, so a merged PR holds them by patch id instead: `git cherry` finds none of the local commits
  * missing from its head, even when later commits there edited the same lines.
+ *
+ * A repo can have a thousand merged PRs, so each question is one git call about all of them, never one call per PR. Only
+ * `landedContent` asks per PR, and only for PRs of this branch's own name.
  */
 async function findMerged(
   pullRequests: readonly PullRequest[],
   branch: string,
   head: string,
-  git: (...args: string[]) => Promise<{ code: number; stdout: string }>,
+  git: Command,
+  shell: Command,
   ownCommits: boolean,
   mainline: string,
 ): Promise<PullRequest | undefined> {
-  const candidates = pullRequests.filter((pr) => pr.state === "MERGED" && pr.headRefName === branch);
+  const merged = pullRequests.filter((pr) => pr.state === "MERGED");
+  const candidates = merged.filter((pr) => pr.headRefName === branch);
   const exact = candidates.find((pr) => pr.headRefOid === head);
   if (exact || !ownCommits) return exact;
-  for (const pr of candidates) {
-    if ((await git("merge-base", "--is-ancestor", "HEAD", pr.headRefOid)).code === 0) return pr;
-  }
+  const landing = mainline ? merged.filter((pr) => pr.mergeCommit?.oid) : [];
+  const mergeOf = (pr: PullRequest) => pr.mergeCommit?.oid ?? "";
+  const listedHeads = [...candidates, ...landing].map((pr) => pr.headRefOid);
+  // A commit this clone never fetched proves nothing either way.
+  const fetched = await fetchedCommits([...listedHeads, ...landing.map(mergeOf)], git);
+  const heads = listedHeads.filter((oid) => fetched?.has(oid));
+  const descendants = await revList(heads, git, "--ancestry-path", "^HEAD");
+  if (!fetched || !descendants) return undefined;
+  const holdsHead = (pr: PullRequest) => pr.headRefOid === head || descendants.has(pr.headRefOid);
+  const ahead = candidates.find(holdsHead);
+  if (ahead) return ahead;
   for (const pr of candidates) {
     if (pr.mergeCommit?.oid && (await landedContent(pr.mergeCommit.oid, git))) return pr;
   }
-  if (!mainline) return undefined;
-  const landed = pullRequests.filter((pr) => pr.state === "MERGED" && pr.mergeCommit?.oid);
-  const [own, merges] = await Promise.all([
-    git("rev-list", "--parents", "HEAD", "--not", "--remotes"),
-    git("rev-list", "--merges", "--max-count=1", "HEAD", "--not", "--remotes"),
-  ]);
-  if (own.code !== 0) return undefined;
-  // The local commits hold no merge when byPatch is set, so they form one line, and the oldest one's parent, which a
-  // remote holds, is where the local work starts. A history that starts on this machine has no such parent.
-  const start = own.stdout.split("\n").filter(Boolean).at(-1)?.split(" ")[1];
-  // git cherry skips merge commits, so a merge's own resolution has no patch id to find in a PR.
-  const byPatch = merges.code === 0 && !merges.stdout;
-  // A repo can have a thousand merged PRs, so the cheap ancestry checks run for all of them before any git cherry, which
-  // diffs every commit on both sides. A head this clone never fetched fails the ancestry check with an error rather than
-  // a no, and proves nothing either way, so it gets no cherry; neither does a merge that never reached the default branch.
-  const patchCandidates: PullRequest[] = [];
-  for (const pr of landed) {
-    const ancestor = (await git("merge-base", "--is-ancestor", "HEAD", pr.headRefOid)).code;
-    if (ancestor !== 0 && (ancestor !== 1 || !byPatch)) continue;
-    if ((await git("merge-base", "--is-ancestor", pr.mergeCommit?.oid ?? "", mainline)).code !== 0) continue;
-    if (ancestor === 0) return pr;
-    patchCandidates.push(pr);
+  const merges = landing.map(mergeOf).filter((oid) => fetched.has(oid));
+  const unlanded = await revList(merges, git, `^${mainline}`);
+  if (!unlanded) return undefined;
+  const landed = landing.filter(
+    (pr) => fetched.has(pr.headRefOid) && fetched.has(mergeOf(pr)) && !unlanded.has(mergeOf(pr)),
+  );
+  return landed.find(holdsHead) ?? (landed.length ? heldByPatch(landed, git, shell) : undefined);
+}
+
+function lines(stdout: string): string[] {
+  return stdout.split("\n").filter(Boolean);
+}
+
+/** The commits one `git rev-list` over all the tips prints, or undefined when it failed and so answers nothing. */
+async function revList(
+  tips: readonly string[],
+  git: Command,
+  ...options: string[]
+): Promise<ReadonlySet<string> | undefined> {
+  if (!tips.length) return new Set();
+  const listed = await git("rev-list", ...options, ...new Set(tips));
+  return listed.code === 0 ? new Set(lines(listed.stdout)) : undefined;
+}
+
+/** Which of these commits the clone has. */
+function fetchedCommits(oids: readonly string[], git: Command): Promise<ReadonlySet<string> | undefined> {
+  return revList(oids, git, "--no-walk", "--ignore-missing");
+}
+
+/**
+ * The first of these PRs whose head holds every local commit, as itself or as a commit with the same patch id. It works
+ * as `git cherry` does, for all the heads at once: patch ids are read only for commits that change the same files as a
+ * local one, and the commit graph says which head reaches which of them. `git cherry` itself then has to agree about the
+ * PR that picks, so a mistake here leaves the checkout unproven.
+ */
+async function heldByPatch(
+  landed: readonly PullRequest[],
+  git: Command,
+  shell: Command,
+): Promise<PullRequest | undefined> {
+  const own = await git("rev-list", "--topo-order", "--parents", "HEAD", "--not", "--remotes");
+  const ownCommits = lines(own.stdout).map((line) => line.split(" "));
+  // A merge has no patch id, so its own resolution cannot be found in a PR.
+  if (own.code !== 0 || ownCommits.some((commit) => commit.length > 2)) return undefined;
+  // Without a merge the local commits form one line, newest first, and the oldest one's parent, which a remote holds, is
+  // where the local work starts. A history that starts on this machine has no such parent.
+  const start = ownCommits.at(-1)?.[1];
+  const local = new Map(ownCommits.map(([sha = ""], index) => [sha, index]));
+  // The options pin what a person's git config could change about the output.
+  const logged = await git(
+    "log",
+    "--topo-order",
+    "--no-show-signature",
+    "--no-diff-merges",
+    "--no-renames",
+    "--name-only",
+    "--format=%x01%H %P",
+    ...new Set(landed.map((pr) => pr.headRefOid)),
+    "HEAD",
+    ...(start ? [`^${start}`] : []),
+  );
+  if (logged.code !== 0) return undefined;
+  const graph = logged.stdout
+    .split("\x01")
+    .slice(1)
+    .map((entry) => {
+      const [ids = "", ...files] = lines(entry);
+      const [sha = "", ...parents] = ids.trim().split(" ");
+      return { sha, parents, files: files.join("\n") };
+    });
+  const localFiles = new Set(graph.filter(({ sha }) => local.has(sha)).map(({ files }) => files));
+  const similar = graph
+    .filter(({ parents, files }) => parents.length < 2 && localFiles.has(files))
+    .map(({ sha }) => sha);
+  // Most unmerged work stops here: nothing on any head changes the files it does.
+  if (similar.every((sha) => local.has(sha))) return undefined;
+  const printed = await shell(
+    "printf '%s\\n' \"$@\" | git diff-tree --stdin --root -p --full-index | git patch-id --stable",
+    ...similar,
+  );
+  if (printed.code !== 0) return undefined;
+  // An empty commit has no patch id, and matches another empty one.
+  const patchIds = new Map(lines(printed.stdout).map((line) => line.split(" ").reverse() as [string, string]));
+  const twins = Map.groupBy(local.keys(), (sha) => patchIds.get(sha));
+  const comparable = new Set(similar);
+  // The local commits each commit holds. A local commit holds itself and every older one. Parents come first, and a
+  // commit that adds nothing shares its parent's set, so a long history stays cheap.
+  const held = new Map<string, ReadonlySet<string>>();
+  const heldBy = (sha: string) => {
+    const index = local.get(sha);
+    if (index !== undefined && !held.has(sha)) held.set(sha, new Set([...local.keys()].slice(index)));
+    return held.get(sha);
+  };
+  for (const { sha, parents } of graph.reverse()) {
+    if (local.has(sha)) continue;
+    const parts = new Set(parents.map(heldBy).filter((part) => part !== undefined));
+    const matches = comparable.has(sha) ? twins.get(patchIds.get(sha)) : undefined;
+    if (matches) parts.add(new Set(matches));
+    const [only] = parts;
+    if (only) held.set(sha, parts.size === 1 ? only : new Set([...parts].flatMap((part) => [...part])));
   }
-  for (const pr of patchCandidates) if (await holdsByPatch(pr, git, start)) return pr;
-  return undefined;
+  const pr = landed.find((candidate) => held.get(candidate.headRefOid)?.size === local.size);
+  return pr && (await holdsByPatch(pr, git, start)) ? pr : undefined;
 }
 
 /**
@@ -698,11 +803,7 @@ async function findMerged(
  * patch id and "+" when it does not, so the head holds them all when none is "+". The limit is the commit the local work
  * starts from, so only the local commits are compared, not the default branch beneath them.
  */
-async function holdsByPatch(
-  pr: PullRequest,
-  git: (...args: string[]) => Promise<{ code: number; stdout: string }>,
-  start: string | undefined,
-): Promise<boolean> {
+async function holdsByPatch(pr: PullRequest, git: Command, start: string | undefined): Promise<boolean> {
   const cherry = await git("cherry", pr.headRefOid, "HEAD", ...(start ? [start] : []));
   return (
     cherry.code === 0 &&
@@ -714,10 +815,7 @@ async function holdsByPatch(
 }
 
 /** Every file changed since HEAD forked from the merge commit's history is identical in the merge commit. */
-async function landedContent(
-  merge: string,
-  git: (...args: string[]) => Promise<{ code: number; stdout: string }>,
-): Promise<boolean> {
+async function landedContent(merge: string, git: Command): Promise<boolean> {
   // A merge commit this clone never fetched fails here, which leaves the checkout unproven.
   const base = await git("merge-base", "HEAD", merge);
   if (base.code !== 0 || !base.stdout) return false;
@@ -738,7 +836,16 @@ interface LookupFailure {
 type PullRequestLookup = (commonDir: string, path: string, branch: string) => Promise<PullRequest[] | LookupFailure>;
 
 async function inspectWorktree(path: string, context: Context, lookup: PullRequestLookup): Promise<Finding> {
-  const git = (...args: string[]) => run(["git", "--no-optional-locks", "-C", path, ...args]);
+  const timeout = context.gitTimeout ?? gitTimeoutMs;
+  let ranOut = false;
+  // Once one command runs out of time the rest are not started, so a stuck disk costs this checkout one wait, not many.
+  const command = async (argv: string[]) => {
+    const result = ranOut ? { code: timedOut, stdout: "" } : await run(argv, path, timeout);
+    ranOut ||= result.code === timedOut;
+    return result;
+  };
+  const git: Command = (...args) => command(["git", "--no-optional-locks", ...args]);
+  const shell: Command = (script = "", ...args) => command(["sh", "-c", script, "sh", ...args]);
   const blockers: string[] = [];
   // What deleting the checkout would lose. A finished worktree archives it, any other keeps it as a blocker.
   const atRisk: string[] = [];
@@ -786,7 +893,7 @@ async function inspectWorktree(path: string, context: Context, lookup: PullReque
   if (open && !pushed) blockers.push(`PR #${open.number} is open, merge or close it`);
   const ownCommits = ahead.code === 0 && Number(ahead.stdout) > 0;
   const mainlineRef = defaultBranch.stdout;
-  const merged = await findMerged(pullRequests, branch, head, git, ownCommits, mainlineRef);
+  const merged = await findMerged(pullRequests, branch, head, git, shell, ownCommits, mainlineRef);
   // A merged branch is usually deleted from the remote, and the pull request is what still holds this commit.
   if (!merged && ahead.code !== 0) blockers.push("unknown commits on no remote, push the branch to keep the work");
   else if (!merged && ahead.stdout !== "0")
@@ -829,6 +936,7 @@ async function inspectWorktree(path: string, context: Context, lookup: PullReque
         : context.staleDays;
   const idle = merged && !archive ? undefined : idleBlocker(touched, window);
   if (idle) blockers.push(idle);
+  if (ranOut) blockers.push(`git did not finish within ${timeout / 1000} s, so its work is unproven. Scan again`);
   return {
     ...findingId("worktree", path, `${head}\0${status.stdout}\0${proof}\0${open?.number ?? ""}`),
     idle,
@@ -860,21 +968,25 @@ async function inspectWorktree(path: string, context: Context, lookup: PullReque
 async function relatedOver(
   pullRequests: readonly PullRequest[],
   branch: string,
-  git: (...args: string[]) => Promise<{ code: number; stdout: string }>,
+  git: Command,
 ): Promise<PullRequest | undefined> {
   const finished = pullRequests.filter((pr) => pr.state !== "OPEN" && pr.headRefName === branch);
-  for (const pr of finished.sort((a, b) => b.number - a.number)) {
-    if ((await git("merge-base", "--is-ancestor", pr.headRefOid, "HEAD")).code === 0) return pr;
-  }
-  return undefined;
+  const fetched = await fetchedCommits(
+    finished.map((pr) => pr.headRefOid),
+    git,
+  );
+  if (!fetched) return undefined;
+  const heads = finished.map((pr) => pr.headRefOid).filter((oid) => fetched.has(oid));
+  // A head missing from this list is one HEAD reaches.
+  const beyond = await revList(heads, git, "^HEAD");
+  if (!beyond) return undefined;
+  return finished
+    .sort((a, b) => b.number - a.number)
+    .find((pr) => fetched.has(pr.headRefOid) && !beyond.has(pr.headRefOid));
 }
 
 /** Days since the newest file `git status` lists was written. A listed file that is gone counts as nothing. */
-async function editAge(
-  path: string,
-  now: number,
-  git: (...args: string[]) => Promise<{ code: number; stdout: string }>,
-): Promise<number> {
+async function editAge(path: string, now: number, git: Command): Promise<number> {
   const [tracked, untracked] = await Promise.all([
     git("diff", "HEAD", "--name-only", "-z"),
     git("ls-files", "-z", "--others", "--exclude-standard"),
